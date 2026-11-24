@@ -34,6 +34,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if let closeObserver { NotificationCenter.default.removeObserver(closeObserver) }
     }
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
+    func applicationWillTerminate(_ notification: Notification) {
+        Model.shared.prepareForTermination()
+    }
     private func showWindow() {
         guard let window = NSApp.windows.first(where: { $0.title.contains("Мост сообщений") }) else { return }
         if let screen = NSScreen.main {
@@ -132,12 +135,13 @@ private struct MenuBarContentView: View {
                     Divider()
                     Toggle("Автозапуск при входе в систему", isOn: Binding(get: { model.autoStart }, set: { model.setAutoStart($0) }))
                     Toggle("Автовключение моста при запуске", isOn: Binding(get: { model.autoRelay }, set: { model.setAutoRelay($0) }))
+                    Toggle("Автовосстановление после сна и сбоев", isOn: Binding(get: { model.autoRecover }, set: { model.setAutoRecover($0) }))
                     Divider()
                     Text(model.status).fixedSize(horizontal: false, vertical: true)
                     Text("Перенесено: \(model.count)").monospacedDigit()
                     HStack {
                         Button("Включить для выбранной группы") { Task { await model.start() } }.disabled(!model.canStart || model.running)
-                        Button("Стоп") { model.stop() }.disabled(!model.running)
+                        Button("Стоп") { model.stopByUser() }.disabled(!model.running && !model.recovering && !model.busy)
                     }
                     Spacer()
                     Text("Только новые сообщения: текст, фото и видео, без истории и правок. Имена берутся из MAX и Telegram. Оставляйте приложение открытым. MAX использует отдельную веб-сессию; токен бота хранится в локальном хранилище приложения. Тексты сообщений не пишутся в логи.")
