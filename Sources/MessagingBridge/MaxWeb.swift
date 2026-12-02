@@ -1,27 +1,77 @@
+import TelegramAccountCore
 import SwiftUI
 import WebKit
 
-enum MaxMediaKind: String { case photo, video, file }
+enum MaxMediaKind: String, Sendable { case photo, video, videoNote, voice, file }
+
+enum MaxNavigationFailure: String {
+    case dns, offline, timeout, connection, tls, cancelled, notStarted, processTerminated, other
+
+    init(_ error: Error) {
+        let error = error as NSError
+        guard error.domain == NSURLErrorDomain else { self = .other; return }
+        switch error.code {
+        case NSURLErrorCannotFindHost, NSURLErrorDNSLookupFailed: self = .dns
+        case NSURLErrorNotConnectedToInternet: self = .offline
+        case NSURLErrorTimedOut: self = .timeout
+        case NSURLErrorCannotConnectToHost, NSURLErrorNetworkConnectionLost: self = .connection
+        case NSURLErrorSecureConnectionFailed, NSURLErrorServerCertificateHasBadDate,
+             NSURLErrorServerCertificateUntrusted, NSURLErrorServerCertificateHasUnknownRoot,
+             NSURLErrorServerCertificateNotYetValid, NSURLErrorClientCertificateRejected,
+             NSURLErrorClientCertificateRequired: self = .tls
+        case NSURLErrorCancelled: self = .cancelled
+        default: self = .other
+        }
+    }
+
+    var title: String {
+        switch self {
+        case .dns: return L10n.text("dns_error")
+        case .offline: return L10n.text("no_internet_connection")
+        case .timeout: return L10n.text("timed_out")
+        case .connection: return L10n.text("network_connection_error")
+        case .tls: return L10n.text("secure_connection_error")
+        case .cancelled: return L10n.text("page_load_interrupted")
+        case .notStarted: return L10n.text("webkit_did_not_start_loading")
+        case .processTerminated: return L10n.text("webkit_content_process_exited")
+        case .other: return L10n.text("navigation_error")
+        }
+    }
+}
 
 @MainActor class MaxWeb: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
     static let endpoint = URL(string: "https://web.max.ru")!
     var onMessage: (([String: Any]) -> Void)?
+    var onContentProcessTerminated: (() -> Void)?
+    var accountGroupDiscovery = false
+    weak var audioObservation: MaxAudioObservation?
+    weak var groupObservation: MaxGroupObservation?
+    var websiteDataStore: WKWebsiteDataStore { .default() }
     lazy var view: WKWebView = {
         let config = WKWebViewConfiguration()
-        config.websiteDataStore = .default()
+        config.websiteDataStore = websiteDataStore
         config.userContentController.add(self, name: "relay")
-        config.userContentController.addUserScript(WKUserScript(source: Self.script, injectionTime: .atDocumentStart, forMainFrameOnly: true))
+        let observingAudio = audioObservation != nil
+        let observingGroups = groupObservation != nil
+        let observing = observingAudio || observingGroups
+        let source = observingAudio ? "{ const bridgeObserveMaxAudio = true; \(Self.script) }"
+            : (observingGroups ? Self.groupObservationScript
+               : accountGroupDiscovery ? "{ const bridgeAccountGroupDiscovery = true; \(Self.script) }" : Self.script)
+        config.userContentController.addUserScript(WKUserScript(source: source, injectionTime: .atDocumentStart, forMainFrameOnly: true))
         let web = WKWebView(frame: .zero, configuration: config)
         web.navigationDelegate = self
-        if #available(macOS 13.3, *) { web.isInspectable = true }
+        if #available(macOS 13.3, *), !observing { web.isInspectable = true }
         return web
     }()
     private var didAutoLoad = false
+    private var currentNavigation: WKNavigation?
+    private weak var terminatedNavigation: WKNavigation?
+    private var contentProcessTerminated = false
     /// Validated target chat for the next load. Only a decimal MAX chat ID
     /// (optionally signed) is accepted; anything else keeps the root URL.
     /// This is set by the Model from the selected *saved* connection only.
     private(set) var desiredChatID: String?
-    static func validatedChatID(_ raw: String?) -> String? {
+    nonisolated static func validatedChatID(_ raw: String?) -> String? {
         guard let raw, !raw.isEmpty, raw.count <= 32 else { return nil }
         let digits = raw.hasPrefix("-") ? raw.dropFirst() : raw[...]
         guard !digits.isEmpty, digits.utf8.allSatisfy({ $0 >= 48 && $0 <= 57 }) else { return nil }
@@ -52,7 +102,9 @@ enum MaxMediaKind: String { case photo, video, file }
         // single navigation. Mark autoLoad done so mounting the panel cannot
         // immediately issue a second, identical navigation.
         didAutoLoad = true
-        view.load(URLRequest(url: Self.url(forChatID: desiredChatID)))
+        reportNavigation("requested")
+        currentNavigation = view.load(URLRequest(url: Self.url(forChatID: desiredChatID)))
+        if currentNavigation == nil { reportNavigation("fail-provisional", failure: .notStarted) }
     }
     func autoLoad() {
         guard !didAutoLoad else { return }
@@ -60,7 +112,16 @@ enum MaxMediaKind: String { case photo, video, file }
         load()
     }
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+        guard !accountGroupDiscovery || !contentProcessTerminated else { return }
         guard message.frameInfo.isMainFrame, message.frameInfo.securityOrigin.host == "web.max.ru", let body = message.body as? [String: Any] else { return }
+        if let audioObservation {
+            if message.frameInfo.securityOrigin.protocol == "https" { audioObservation.receive(body) }
+            return
+        }
+        if let groupObservation {
+            if message.frameInfo.securityOrigin.protocol == "https" { groupObservation.receive(body) }
+            return
+        }
         onMessage?(body)
     }
     func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction, decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
@@ -68,10 +129,27 @@ enum MaxMediaKind: String { case photo, video, file }
         decisionHandler(.allow)
     }
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
-        onMessage?(["kind": "nav", "stage": "start", "url": webView.url?.absoluteString ?? ""])
+        if let navigation, navigation === terminatedNavigation { return }
+        contentProcessTerminated = false
+        currentNavigation = navigation
+        if let audioObservation {
+            audioObservation.navigationStarted()
+            return
+        }
+        if let groupObservation {
+            groupObservation.navigationStarted()
+            return
+        }
+        reportNavigation("start")
+    }
+    func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+        guard navigation === currentNavigation else { return }
+        reportNavigation("commit")
     }
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-        onMessage?(["kind": "nav", "stage": "finish", "url": webView.url?.absoluteString ?? ""])
+        guard navigation === currentNavigation else { return }
+        reportNavigation("finish")
+        guard !accountGroupDiscovery, audioObservation == nil, groupObservation == nil else { return }
         Task { @MainActor in
             let js = "JSON.stringify({title: document.title || '', textLen: (document.body && document.body.innerText ? document.body.innerText.length : 0), host: location.hostname || '', visibility: document.visibilityState || '', ws: (window.familyRelay && window.familyRelay.wsCount) || 0, ready: (window.familyRelay && window.familyRelay.loggedIn) || false})"
             if let raw = try? await webView.evaluateJavaScript(js) as? String,
@@ -82,36 +160,225 @@ enum MaxMediaKind: String { case photo, video, file }
         }
     }
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
-        onMessage?(["kind": "nav", "stage": "fail", "error": error.localizedDescription])
+        guard navigation === currentNavigation else { return }
+        reportNavigation("fail", failure: MaxNavigationFailure(error))
     }
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
-        onMessage?(["kind": "nav", "stage": "fail-provisional", "error": error.localizedDescription])
+        guard navigation === currentNavigation else { return }
+        reportNavigation("fail-provisional", failure: MaxNavigationFailure(error))
+    }
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        if accountGroupDiscovery {
+            // A late mount must join the model's backoff instead of loading.
+            didAutoLoad = true
+            contentProcessTerminated = true
+            if let currentNavigation { terminatedNavigation = currentNavigation }
+        }
+        currentNavigation = nil
+        if let onContentProcessTerminated {
+            onContentProcessTerminated()
+        } else {
+            reportNavigation("fail", failure: .processTerminated)
+        }
+    }
+    private func reportNavigation(_ stage: String, failure: MaxNavigationFailure? = nil) {
+        guard audioObservation == nil, groupObservation == nil else { return }
+        var event: [String: Any] = ["kind": "nav", "stage": stage]
+        if let failure { event["category"] = failure.rawValue }
+        onMessage?(event)
     }
     func configure(chat: String, enabled: Bool) async throws {
-        _ = try await view.callAsyncJavaScript("window.familyRelay.chat = chat; window.familyRelay.enabled = enabled; window.familyRelay.since = Date.now() - 3000;", arguments: ["chat": chat, "enabled": enabled], in: nil, contentWorld: .page)
+        _ = try await view.callAsyncJavaScript("window.familyRelay.configure(chat, enabled);", arguments: ["chat": chat, "enabled": enabled], in: nil, contentWorld: .page)
+    }
+    /// Opt-in two-route prototype only. Arms one MAX session for both validated
+    /// chats without any navigation; the ordinary single-route configure call
+    /// above is unchanged. An empty list disables the relay.
+    func configure(chats: [String], enabled: Bool) async throws {
+        _ = try await view.callAsyncJavaScript("window.familyRelay.configureChats(chats, enabled);", arguments: ["chats": chats, "enabled": enabled], in: nil, contentWorld: .page)
+    }
+    nonisolated static func validatedAccountChatID(_ raw: String) -> Bool {
+        guard validatedChatID(raw) != nil, let value = Int64(raw) else { return false }
+        return value != 0 && (-9_007_199_254_740_991...9_007_199_254_740_991).contains(value)
+            && String(value) == raw
+    }
+
+    func configureAccount(chats: [String], run: UUID?) async throws {
+        let accepted = try await view.callAsyncJavaScript(
+            "return window.familyRelay.configureAccount(chats, run);",
+            arguments: ["chats": chats, "run": run?.uuidString as Any? ?? NSNull()],
+            in: nil, contentWorld: .page
+        )
+        guard accepted as? Bool == true else { throw RelayError.configuration }
+    }
+
+    func sendAccount(chat: String, text: String, run: UUID) async throws {
+        let accepted = try await view.callAsyncJavaScript(
+            "return await window.familyRelay.sendAccount(chat, text, run);",
+            arguments: ["chat": chat, "text": text, "run": run.uuidString],
+            in: nil, contentWorld: .page
+        )
+        guard accepted as? Bool == true else { throw RelayError.configuration }
+    }
+
+    func resolveAccountMedia(chat: String, message: String, reference: [String: String], run: UUID) async throws -> AccountMAXAttachment {
+        let resolved = try await view.callAsyncJavaScript(
+            "return await window.familyRelay.resolveAccountMedia(chat, message, reference, run);",
+            arguments: ["chat": chat, "message": message, "reference": reference, "run": run.uuidString],
+            in: nil, contentWorld: .page
+        )
+        guard let item = resolved as? [String: Any],
+              let kind = (item["kind"] as? String).flatMap(RelayMediaKind.init(rawValue:)),
+              let url = item["url"] as? String else { throw BridgeMediaError.downloadFailed }
+        let source = RelayMedia(kind: kind, url: url, name: item["name"] as? String, mime: item["mime"] as? String)
+        let duration = min(max((item["duration"] as? Int) ?? 0, 0), 86_400)
+        return AccountMAXAttachment(source: source, videoNote: item["videoNote"] as? Bool == true, duration: duration)
+    }
+
+    func sendAccountMedia(chat: String, kind: MaxMediaKind, data: Data, text: String,
+                          fileName: String, mime: String, duration: Int, run: UUID) async throws {
+        let accepted = try await view.callAsyncJavaScript(
+            "return await window.familyRelay.sendAccountMedia(chat, kind, base64, text, fileName, mime, duration, run);",
+            arguments: ["chat": chat, "kind": kind.rawValue, "base64": data.base64EncodedString(), "text": text,
+                        "fileName": fileName, "mime": mime, "duration": duration, "run": run.uuidString],
+            in: nil, contentWorld: .page
+        )
+        guard accepted as? Bool == true else { throw RelayError.configuration }
+    }
+
+    func armVoiceIDRange() async throws {
+        let armed = try await view.callAsyncJavaScript(
+            "return window.familyRelay.armVoiceIDRange();",
+            arguments: [:], in: nil, contentWorld: .page
+        )
+        guard armed as? Bool == true else { throw RelayError.configuration }
+    }
+    func armAudioObservation(chat: String) async throws {
+        _ = try await view.callAsyncJavaScript(
+            "window.armBridgeAudioObservation(chat);",
+            arguments: ["chat": chat], in: nil, contentWorld: .page
+        )
+    }
+    func armGroupObservation() async throws {
+        _ = try await view.callAsyncJavaScript(
+            "window.armBridgeGroupObservation();",
+            arguments: [:], in: nil, contentWorld: .page
+        )
     }
     func send(chat: String, text: String) async throws {
         _ = try await view.callAsyncJavaScript("return await window.familyRelay.send(chat, text);", arguments: ["chat": chat, "text": text], in: nil, contentWorld: .page)
     }
-    func sendMedia(chat: String, kind: MaxMediaKind, data: Data, text: String, fileName: String, mime: String = "") async throws {
+    func sendMedia(chat: String, kind: MaxMediaKind, data: Data, text: String, fileName: String, mime: String = "", duration: Int? = nil) async throws {
         let base64 = data.base64EncodedString()
         _ = try await view.callAsyncJavaScript(
-            "return await window.familyRelay.sendMedia(chat, kind, base64, text, fileName, mime);",
-            arguments: ["chat": chat, "kind": kind.rawValue, "base64": base64, "text": text, "fileName": fileName, "mime": mime],
+            "return await window.familyRelay.sendMedia(chat, kind, base64, text, fileName, mime, duration);",
+            arguments: ["chat": chat, "kind": kind.rawValue, "base64": base64, "text": text, "fileName": fileName, "mime": mime, "duration": duration ?? 0],
             in: nil, contentWorld: .page
         )
     }
+    private var groupRequest: (id: UUID, result: CheckedContinuation<Any?, Error>, timeout: Task<Void, Never>)?
+    var groupDiagnosticsEnabled = false
+    private(set) var groupDiagnostic: String?
+
     func refreshGroups() async throws -> [Group] {
-        let result = try await view.callAsyncJavaScript("return await window.familyRelay.refreshGroups();", arguments: [:], in: nil, contentWorld: .page)
-        return (result as? [[String: Any]] ?? []).compactMap { d in
+        let result: Any?
+        if accountGroupDiscovery {
+            try Task.checkCancellation()
+            guard groupRequest == nil else { throw RelayError.configuration }
+            if groupDiagnosticsEnabled { groupDiagnostic = "MAX opcode=53 outcome=bridgeError" }
+            result = try await withCheckedThrowingContinuation { continuation in
+                let id = UUID()
+                let timeout = Task { @MainActor [weak self] in
+                    do { try await Task.sleep(for: .seconds(20)) } catch { return }
+                    guard let self, self.groupRequest?.id == id else { return }
+                    if self.groupDiagnosticsEnabled { self.groupDiagnostic = "MAX opcode=53 outcome=timeout" }
+                    self.cancelAccountGroupDiscovery(id: id)
+                }
+                groupRequest = (id, continuation, timeout)
+                let script = groupDiagnosticsEnabled ? """
+                    let diagnostic;
+                    try {
+                        const groups = await window.familyRelay.discoverAccountGroups(id, summary => diagnostic = summary);
+                        return {groups, diagnostic};
+                    } catch (_) {
+                        return {diagnostic: diagnostic ?? null};
+                    }
+                    """ : "return await window.familyRelay.discoverAccountGroups(id);"
+                view.callAsyncJavaScript(
+                    script,
+                    arguments: ["id": id.uuidString], in: nil, in: .page
+                ) { [weak self] result in
+                    self?.finishAccountGroupDiscovery(id: id, result: result)
+                }
+            }
+        } else {
+            result = try await view.callAsyncJavaScript("return await window.familyRelay.refreshGroups();",
+                                                       arguments: [:], in: nil, contentWorld: .page)
+        }
+        let rows: [[String: Any]]?
+        if accountGroupDiscovery, groupDiagnosticsEnabled {
+            let envelope = result as? [String: Any]
+            if let diagnostic = envelope?["diagnostic"] as? [String: Any] {
+                groupDiagnostic = Self.safeGroupDiagnostic(diagnostic)
+            }
+            rows = envelope?["groups"] as? [[String: Any]]
+        } else {
+            rows = result as? [[String: Any]]
+        }
+        if accountGroupDiscovery, rows == nil { throw RelayError.configuration }
+        return (rows ?? []).compactMap { d in
             guard let id = d["id"] as? String, let title = d["title"] as? String else { return nil }
             return Group(id: id, title: title)
         }
     }
+
+    static func safeGroupDiagnostic(_ raw: [String: Any]) -> String {
+        let outcomes = ["complete", "offline", "timeout", "rejected", "invalidPage",
+                        "invalidChat", "unknownMembership", "pageLimit"]
+        let outcome = outcomes.first(where: { $0 == raw["outcome"] as? String }) ?? "bridgeError"
+        let fields = ["pages", "replies", "dialog", "chat", "channel", "other", "duplicates", "groups"]
+        let counts = fields.map { key in
+            let value = raw[key] as? Int ?? 0
+            return "\(key)=\((0...Int(Int32.max)).contains(value) ? value : 0)"
+        }
+        return "MAX opcode=53 outcome=\(outcome) " + counts.joined(separator: " ")
+    }
+
+    private func finishAccountGroupDiscovery(id: UUID, result: Result<Any, Error>) {
+        guard let request = groupRequest, request.id == id else { return }
+        groupRequest = nil
+        request.timeout.cancel()
+        switch result {
+        case .success(let value): request.result.resume(returning: value)
+        case .failure(let error): request.result.resume(throwing: error)
+        }
+    }
+
+    func cancelAccountGroupDiscovery() {
+        if let id = groupRequest?.id { cancelAccountGroupDiscovery(id: id) }
+    }
+
+    private func cancelAccountGroupDiscovery(id: UUID) {
+        guard groupRequest?.id == id else { return }
+        finishAccountGroupDiscovery(id: id, result: .failure(CancellationError()))
+        view.callAsyncJavaScript("window.familyRelay?.cancelAccountGroupDiscovery(id);",
+                                 arguments: ["id": id.uuidString], in: nil, in: .page,
+                                 completionHandler: nil)
+    }
+
     static let script = #"""
     (() => {
       if (location.hostname !== 'web.max.ru') return;
-      const post = x => { try { window.webkit.messageHandlers.relay.postMessage(x); } catch (_) {} };
+      const emitToHost = x => {
+        if (window.chrome && window.chrome.webview && window.chrome.webview.postMessage) {
+          window.chrome.webview.postMessage(x);
+        } else if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.relay) {
+          window.webkit.messageHandlers.relay.postMessage(x);
+        }
+      };
+      const post = x => { try { emitToHost(x); } catch (_) {} };
+      // Fixed codes only. Never send URLs, upload tokens, response bodies or
+      // filenames here: the host persists these codes in its event journal.
+      const mediaStage = code => post({kind:'debug', stage:'media', code:code});
       const Native = window.WebSocket;
       const allowed = h => h === 'oneme.ru' || h === 'max.ru' || h.endsWith('.oneme.ru') || h.endsWith('.max.ru');
       const td = new TextDecoder('utf-8');
@@ -330,8 +597,167 @@ enum MaxMediaKind: String { case photo, video, file }
         return out;
       }
 
+      if (typeof bridgeObserveMaxAudio !== 'undefined' && bridgeObserveMaxAudio) {
+        const observe = (event, details = {}) => post({kind:'audio-observation', event, ...details});
+        const own = (value, key) => value && Object.hasOwn(value, key) ? value[key] : undefined;
+        const fieldNames = ['_type', 'audioId', 'duration', 'wave', 'token', 'url'];
+        let authenticatedSocket = null, armed = false, done = false, timer;
+        let chat = null, deadline = 0;
+
+        const finish = (event, details) => {
+          done = true;
+          chat = null;
+          authenticatedSocket = null;
+          clearTimeout(timer);
+          observe(event, details);
+        };
+        window.armBridgeAudioObservation = target => {
+          if (done || armed || authenticatedSocket?.readyState !== 1 ||
+              typeof target !== 'string' || !/^-?[0-9]{1,32}$/.test(target)) {
+            if (!done && !armed) finish('ARM_FAILED');
+            return;
+          }
+          armed = true;
+          chat = target;
+          deadline = performance.now() + 120000;
+          timer = setTimeout(() => finish('EXPIRED'), 120000);
+          observe('READY');
+        };
+
+        window.WebSocket = class extends Native {
+          constructor(...args) {
+            super(...args);
+            let host;
+            try { host = new URL(String(args[0])).hostname; } catch (_) { return; }
+            if (!allowed(host)) return;
+            this.addEventListener('message', ({data}) => {
+              if (done || (authenticatedSocket && authenticatedSocket !== this)) return;
+              const eligible = armed && authenticatedSocket === this;
+              const inspect = raw => {
+                if (done) return;
+                const f = parseFrame(raw);
+                if (!f || f.error || !f.payload) return;
+                if (!authenticatedSocket && this.readyState === 1 &&
+                    f.cmd === 1 && (f.opcode === 19 || f.opcode === 23)) {
+                  authenticatedSocket = this;
+                  observe('SOCKET_READY');
+                  return;
+                }
+                if (!eligible || f.cmd !== 0 || f.opcode !== 128) return;
+                if (performance.now() >= deadline) { finish('EXPIRED'); return; }
+                const chatID = own(f.payload, 'chatId');
+                if (!['string', 'number', 'bigint'].includes(typeof chatID) || String(chatID) !== chat) return;
+                const message = own(f.payload, 'message');
+                for (const attachmentField of ['attaches', 'attachments']) {
+                  const items = own(message, attachmentField);
+                  if (!Array.isArray(items)) continue;
+                  const audio = items.find(item => own(item, '_type') === 'AUDIO');
+                  if (!audio) continue;
+                  const fields = {};
+                  for (const field of fieldNames) {
+                    if (!Object.hasOwn(audio, field)) continue;
+                    const value = audio[field];
+                    if (value instanceof Uint8Array) fields[field] = {type:'bin', length:value.byteLength};
+                    else if (value === null) fields[field] = {type:'null'};
+                    else if (Array.isArray(value)) fields[field] = {type:'array'};
+                    else fields[field] = {type:typeof value === 'object' ? 'map' : typeof value};
+                    if (field === 'duration' && Number.isSafeInteger(value) && value >= 0 && value <= 86400000) {
+                      fields[field].duration = value;
+                    }
+                  }
+                  finish('CAPTURED', {attachmentField, fields});
+                  return;
+                }
+              };
+              if (typeof Blob !== 'undefined' && data instanceof Blob) {
+                data.arrayBuffer().then(inspect).catch(() => {});
+              } else {
+                inspect(data);
+              }
+            });
+            this.addEventListener('close', () => {
+              if (authenticatedSocket === this) finish('DISCONNECTED');
+            });
+          }
+        };
+        return;
+      }
+
       const marker = String.fromCharCode(0x2063, 0x200B, 0x2063, 0x200B, 0x2063);
-      const state = { chat: '', enabled: false, socket: null, sockets: new Set(), seq: -30000, pending: new Map(), wsCount: 0, wsHost: '', loggedIn: false, counts: {}, since: Date.now() - 3000, refresh: null, seen: new Set(), sentIds: new Set(), groupMap: new Map(), contactNames: new Map() };
+      const state = { chat: '', chats: [], enabled: false, socket: null, sockets: new Set(), seq: -30000, pending: new Map(), wsCount: 0, wsHost: '', loggedIn: false, counts: {}, since: Date.now() - 3000, refresh: null, seen: new Set(), sentIds: new Set(), groupMap: new Map(), contactNames: new Map() };
+      const fileUploads = new Map();
+      let fileRun = 0;
+      const allowedChats = () => Array.isArray(state.chats) && state.chats.length ? state.chats : (state.chat ? [String(state.chat)] : []);
+      state.configure = (chat, enabled) => {
+        if (chat !== state.chat || enabled !== state.enabled) {
+          fileRun += 1;
+          for (const upload of fileUploads.values()) upload.cancel();
+        }
+        state.chat = chat;
+        state.chats = [];
+        state.enabled = enabled;
+        state.since = Date.now() - 3000;
+      };
+      // Opt-in two-route prototype: one MAX session listens to both validated
+      // chats; no navigation is forced. An empty list is used only to disable.
+      state.configureChats = (chats, enabled) => {
+        if (!Array.isArray(chats) || chats.length > 2) return false;
+        return configureChatList(chats, enabled);
+      };
+      const configureChatList = (chats, enabled) => {
+        const ids = chats.filter(id => /^-?\d+$/.test(String(id))).map(String);
+        if (ids.length !== chats.length) return false;
+        const changed = ids.join(',') !== allowedChats().join(',') || enabled !== state.enabled;
+        if (changed) {
+          fileRun += 1;
+          for (const upload of fileUploads.values()) upload.cancel();
+        }
+        state.chats = ids;
+        state.chat = ids[0] || '';
+        state.enabled = enabled;
+        state.since = Date.now() - 3000;
+        return true;
+      };
+      // The account bridge attaches a run ID to every event and accepts
+      // frames only from the authenticated socket for that run.
+      let accountRun = null;
+      let accountSocket = null;
+      const accountGroupDiscovery = typeof bridgeAccountGroupDiscovery !== 'undefined';
+      let availableAccountGroups = new Set();
+      const accountUploads = new Set();
+      const cancelAccountUploads = () => {
+        for (const upload of accountUploads) upload.abort();
+      };
+      const accountActive = (chat, run) => accountRun && accountRun === run && accountSocket === state.socket
+        && accountSocket?.readyState === 1 && state.enabled && state.loggedIn && allowedChats().includes(chat);
+      const validAccountChatID = id => typeof id === 'string' && id !== '0'
+        && String(Number(id)) === id && Number.isSafeInteger(Number(id));
+      state.configureAccount = (chats, run) => {
+        if (run === null) {
+          cancelAccountUploads();
+          accountRun = accountSocket = null;
+          return state.configureChats([], false);
+        }
+        if (!Array.isArray(chats) || !chats.length || new Set(chats).size !== chats.length
+            || chats.some(id => !validAccountChatID(id))
+            || typeof run !== 'string' || !run || !state.loggedIn || state.socket?.readyState !== 1) return false;
+        if (accountGroupDiscovery && !chats.every(id => availableAccountGroups.has(id))) return false;
+        if (run !== accountRun) cancelAccountUploads();
+        if (!configureChatList(chats, true)) return false;
+        state.since = Date.now();
+        accountRun = run;
+        accountSocket = state.socket;
+        return true;
+      };
+      let voiceIDRangeDeadline;
+      let voiceIDRangeClaimed = false;
+      const voiceIDRangeActive = () => voiceIDRangeDeadline !== undefined && performance.now() < voiceIDRangeDeadline;
+      state.armVoiceIDRange = () => {
+        if (voiceIDRangeDeadline !== undefined || !state.enabled || !state.loggedIn) return false;
+        voiceIDRangeDeadline = performance.now() + 120000;
+        mediaStage('voiceIDRangeArmed');
+        return true;
+      };
       window.familyRelay = state;
       post({kind:'debug', stage:'start', host: location.hostname});
 
@@ -490,6 +916,10 @@ enum MaxMediaKind: String { case photo, video, file }
           const item = {kind: 'video', videoId: videoId.toString(), token: token};
           if (name) item.name = name;
           if (mime) item.mime = mime;
+          if (attach.videoType === 1) item.videoNote = '1';
+          if (typeof attach.duration === 'number' && Number.isFinite(attach.duration)) {
+            item.duration = String(Math.max(0, Math.round(attach.duration / 1000)));
+          }
           return item;
         }
         if (type === 'FILE') {
@@ -512,7 +942,7 @@ enum MaxMediaKind: String { case photo, video, file }
         }
         return null;
       };
-      const resolveMedia = async (items, chat, messageId) => {
+      const resolveMedia = async (items, chat, messageId, socket = null) => {
         const out = [];
         for (const item of items) {
           if (item.kind === 'photo') { out.push({kind: 'photo', url: item.url}); continue; }
@@ -530,22 +960,26 @@ enum MaxMediaKind: String { case photo, video, file }
                 chatId: bigintOrNull(chat),
                 postId: 0n,
                 messageId: bigintOrNull(messageId)
-              });
-              const url = urlOf(payload && (payload.MP4_720 || payload.MP4_480 || payload.MP4_360 || payload.MP4_240 || payload.MP4_144 || payload.DASH || payload.HLS || payload.EXTERNAL));
+              }, undefined, undefined, socket);
+              const url = urlOf(payload && (payload.MP4_720 || payload.MP4_480 || payload.MP4_360 || payload.MP4_240 || payload.MP4_144 || (!socket && (payload.DASH || payload.HLS || payload.EXTERNAL))));
               if (url) {
                 const media = {kind: 'video', url: url};
                 if (item.name) media.name = item.name;
                 if (item.mime) media.mime = item.mime;
+                if (socket) {
+                  media.videoNote = item.videoNote === '1';
+                  media.duration = Number(item.duration) || 0;
+                }
                 out.push(media);
               }
               else post({kind:'debug', stage:'media', error:'video url missing'});
             } else if (item.kind === 'file') {
               const payload = await request(88, {
                 fileId: bigintOrNull(item.fileId),
-                chatId: bigintOrNull(item.chatId || chat),
-                messageId: bigintOrNull(item.messageId || messageId),
+                chatId: bigintOrNull(socket ? chat : (item.chatId || chat)),
+                messageId: bigintOrNull(socket ? messageId : (item.messageId || messageId)),
                 itemType: 'REGULAR'
-              });
+              }, undefined, undefined, socket);
               const url = urlOf(payload && payload.url);
               if (url) {
                 const media = {kind: 'file', url: url, name: item.name};
@@ -561,6 +995,13 @@ enum MaxMediaKind: String { case photo, video, file }
         return out;
       };
 
+      state.resolveAccountMedia = async (chat, messageId, item, run) => {
+        if (!accountActive(chat, run)) throw new Error('offline');
+        const result = await resolveMedia([item], chat, messageId, accountSocket);
+        if (!accountActive(chat, run) || result.length !== 1) throw new Error('media unavailable');
+        return result[0];
+      };
+
       const wire = (f, type) => {
         const key = f.opcode + ':' + f.cmd;
         state.counts[key] = (state.counts[key] || 0) + 1;
@@ -569,24 +1010,146 @@ enum MaxMediaKind: String { case photo, video, file }
         post({kind:'debug', stage:'frame', opcode:f.opcode, cmd:f.cmd, seq:f.seq, len:f.len, comp:f.comp, type:type || '', error:f.error || '', groups: groupsOf(f.payload && f.payload.chats).length});
       };
 
-      const settle = f => {
+      // Exact identifiers from the MAX client's protocol error handlers.
+      // Never export an unrecognized value, even if it looks like an identifier.
+      const voiceSendErrors = new Set([
+        'error.user.restricted.send',
+        'chat.send.msg.no.permission.because.forwardNotAllowed',
+        'comments.channel.send.msg.no.permission.because.blocked',
+        'service.unavailable'
+      ]);
+      const settle = (f, ws) => {
         const pending = state.pending.get(f.seq);
         if (!pending || pending.opcode !== f.opcode || (f.cmd !== 1 && f.cmd !== 3)) return false;
+        if (pending.boundSocket && pending.boundSocket !== ws) return false;
         clearTimeout(pending.timer);
         state.pending.delete(f.seq);
-        if (f.cmd === 3 || (f.payload && f.payload.error)) pending.reject(new Error('rejected'));
-        else pending.resolve(f.payload || {});
+        if (f.cmd === 3 || (f.payload && f.payload.error)
+            || (f.opcode === 64 && f.payload && (f.payload.error_code !== undefined || f.payload.errorCode !== undefined))) {
+          // Keep the rejection reason out of the journal. Only a coarse,
+          // fixed category may cross postMessage; never the raw value.
+          const err = new Error('rejected');
+          const p = f.payload || {};
+          err.safeCategory = (p.error_code !== undefined || p.errorCode !== undefined)
+            ? 'WithCode' : (typeof p.error === 'string' ? 'WithError' : 'NoDetail');
+          if (pending.kind === 'send-voice') {
+            err.voiceStage = f.cmd !== 3 ? 'voiceSendAckWithError'
+              : voiceSendErrors.has(p.error) ? 'voiceSend.' + p.error : 'voiceSendUnknownError';
+          }
+          pending.reject(err);
+        } else pending.resolve(f.payload || {});
         return true;
       };
 
-      const request = (opcode, payload, kind, timeoutMs) => new Promise((resolve, reject) => {
-        if (!state.socket || state.socket.readyState !== 1) return reject(new Error('offline'));
+      const request = (opcode, payload, kind, timeoutMs, boundSocket = null) => new Promise((resolve, reject) => {
+        const socket = boundSocket || state.socket;
+        if (!socket || socket !== state.socket || socket.readyState !== 1) return reject(new Error('offline'));
         const seq = nextSeq();
         const timer = setTimeout(() => { state.pending.delete(seq); reject(new Error('timeout')); }, timeoutMs || 15000);
-        state.pending.set(seq, {resolve, reject, timer, kind, opcode});
-        try { state.socket.send(makeFrame(0, seq, opcode, payload)); }
+        state.pending.set(seq, {resolve, reject, timer, kind, opcode, boundSocket});
+        try { socket.send(makeFrame(0, seq, opcode, payload)); }
         catch (_) { clearTimeout(timer); state.pending.delete(seq); reject(new Error('offline')); }
       });
+
+      let groupSession = 0;
+      let lastAccountLogin;
+      let groupDiscovery = null;
+      state.cancelAccountGroupDiscovery = id => {
+        if (!groupDiscovery || (id && groupDiscovery.id !== id)) return;
+        groupDiscovery = null;
+        for (const [seq, pending] of state.pending) {
+          if (pending.kind !== 'account-groups') continue;
+          state.pending.delete(seq);
+          clearTimeout(pending.timer);
+          pending.reject(new Error('offline'));
+        }
+      };
+      state.discoverAccountGroups = (id, report) => {
+        if (!state.loggedIn || state.socket?.readyState !== 1) {
+          report?.({outcome:'offline'});
+          throw new Error('offline');
+        }
+        if (groupDiscovery?.id === id) return groupDiscovery.promise;
+        state.cancelAccountGroupDiscovery();
+        availableAccountGroups.clear();
+        const socket = state.socket;
+        const flight = {id};
+        groupDiscovery = flight;
+        const diagnostic = report ? {
+          outcome:'bridgeError', pages:0, replies:0, dialog:0, chat:0, channel:0, other:0, duplicates:0, groups:0
+        } : null;
+        // The web client's GET_CHATS loader follows the response marker to
+        // zero. The login snapshot and GET_CHATS_BULK are not list completion.
+        flight.promise = (async () => {
+          const groups = new Map();
+          let marker = Date.now();
+          const deadline = marker + 15000;
+          for (let page = 0; page < 32; page++) {
+            const remaining = deadline - Date.now();
+            if (remaining <= 0) throw new Error('timeout');
+            if (diagnostic) diagnostic.pages++;
+            const p = await request(53, {marker, count:100}, 'account-groups', remaining, socket);
+            if (diagnostic) {
+              diagnostic.replies++;
+              if (Array.isArray(p.chats)) {
+                for (const chat of p.chats) {
+                  switch (chat?.type) {
+                    case 'DIALOG': diagnostic.dialog++; break;
+                    case 'CHAT': diagnostic.chat++; break;
+                    case 'CHANNEL': diagnostic.channel++; break;
+                    default: diagnostic.other++;
+                  }
+                }
+              }
+            }
+            if (groupDiscovery !== flight || socket !== state.socket ||
+                socket.readyState !== 1 || !state.loggedIn) throw new Error('offline');
+            if (!Array.isArray(p.chats) || !Number.isSafeInteger(p.marker) ||
+                p.marker < 0 || p.marker >= marker) throw new Error('invalid groups');
+
+            for (const chat of p.chats) {
+              if (!chat || !['DIALOG', 'CHAT', 'CHANNEL'].includes(chat.type)) throw new Error('invalid chat');
+              if (chat.type !== 'CHAT') continue;
+              const id = asString(chat.id);
+              if (!validAccountChatID(id)) throw new Error('invalid chat');
+              const member = chat.status === 'ACTIVE' || chat.status === 'ARCHIVED';
+              if (!member && !['LEFT', 'REMOVED', 'CLOSED', 'HIDDEN', 'BLOCKED'].includes(chat.status)) {
+                throw new Error('unknown membership');
+              }
+              if (!groups.has(id)) groups.set(id, member ? {id, title:String(chat.title || chat.name || id)} : null);
+              else if (diagnostic) diagnostic.duplicates++;
+            }
+
+            marker = p.marker;
+            if (marker === 0) {
+              const list = Array.from(groups.values()).filter(Boolean);
+              availableAccountGroups = new Set(list.map(g => g.id));
+              if (diagnostic) {
+                diagnostic.outcome = 'complete';
+                diagnostic.groups = list.length;
+              }
+              return list;
+            }
+          }
+          throw new Error('incomplete groups');
+        })();
+        if (diagnostic) {
+          flight.promise = flight.promise.catch(error => {
+            const outcomes = new Map([
+              ['offline', 'offline'], ['timeout', 'timeout'], ['rejected', 'rejected'],
+              ['invalid groups', 'invalidPage'], ['invalid chat', 'invalidChat'],
+              ['unknown membership', 'unknownMembership'], ['incomplete groups', 'pageLimit']
+            ]);
+            diagnostic.outcome = outcomes.get(error?.message) || 'bridgeError';
+            throw error;
+          });
+        }
+        flight.promise = flight.promise.finally(() => {
+          if (groupDiscovery === flight) groupDiscovery = null;
+          if (diagnostic) report(diagnostic);
+        });
+        return flight.promise;
+      };
 
       const applyGroups = (chats, kind) => {
         for (const g of groupsOf(chats)) state.groupMap.set(g.id, g.title);
@@ -603,10 +1166,10 @@ enum MaxMediaKind: String { case photo, video, file }
         return state.refresh;
       };
 
-      const recordSent = payload => {
+      const recordSent = (chat, payload) => {
         const id = payload && payload.message && payload.message.id;
         if (id !== undefined && id !== null) {
-          state.sentIds.add(String(id));
+          state.sentIds.add(String(chat) + ':' + String(id));
           if (state.sentIds.size > 5000) state.sentIds.clear();
         }
         return true;
@@ -623,81 +1186,328 @@ enum MaxMediaKind: String { case photo, video, file }
         try { return JSON.parse(text || '{}') || {}; } catch (_) { return {}; }
       };
 
+      const lastUploadedByte = headers => {
+        const parseByte = value => {
+          if (!value || !value.trim()) return undefined;
+          const byte = Number(value);
+          return Number.isSafeInteger(byte) && byte >= 0 ? byte : undefined;
+        };
+        const last = parseByte(headers.get('X-Last-Known-Byte'));
+        if (last !== undefined) return last;
+        for (const range of (headers.get('Range') || '').split(',')) {
+          const [first, end] = range.split('/')[0].split('-');
+          const last = parseByte(end);
+          if (parseByte(first) === 0 && last !== undefined) return last;
+        }
+      };
+
+      const fileIDOf = value => typeof value === 'number' && !Number.isSafeInteger(value)
+        ? null : bigintOrNull(value);
+
+      const uploadFile = async (socket, fileId, url, headers, bytes, runSignal = null) => {
+        if (fileUploads.has(fileId)) throw new Error('file upload already pending');
+        const controller = new AbortController();
+        let timer, cancel;
+        const deadline = new Promise((_, reject) => {
+          cancel = () => reject(new Error('offline'));
+          timer = setTimeout(() => reject(new Error('fileProcessingTimeout')), 60000);
+        });
+        runSignal?.addEventListener('abort', cancel, {once: true});
+        // A completion push may arrive while fetch is still reading the POST.
+        const processing = new Promise((resolve, reject) => {
+          fileUploads.set(fileId, {socket, cancel, finish: reason => reason ? reject(new Error(reason)) : resolve()});
+        });
+        const postFile = async () => {
+          const response = await fetch(url, {method: 'POST', headers, body: bytes, signal: controller.signal});
+          if (controller.signal.aborted) return;
+          const {status} = response;
+          const last = lastUploadedByte(response.headers);
+          if ((status === 416 && last !== undefined) ||
+              ((status === 200 || status === 201) && (last === undefined ? status === 201 : last < bytes.length - 1))) {
+            throw new Error('filePostIncomplete');
+          }
+          const result = await uploadResult(response);
+          if (controller.signal.aborted) return;
+          if (Object.hasOwn(result, 'error_code')) throw new Error('filePostRejected');
+          mediaStage('uploaded');
+        };
+        try {
+          await Promise.race([Promise.all([postFile(), processing]), deadline]);
+          mediaStage('fileProcessingConfirmed');
+        } catch (error) {
+          mediaStage('uploadFailed');
+          if (error?.message === 'filePostIncomplete') mediaStage('filePostIncomplete');
+          if (error?.message === 'filePostRejected') mediaStage('filePostRejected');
+          if (error?.message === 'fileProcessingRejected') mediaStage('fileProcessingRejected');
+          if (error?.message === 'fileProcessingTimeout') mediaStage('fileProcessingTimeout');
+          throw new Error('file upload failed');
+        } finally {
+          clearTimeout(timer);
+          fileUploads.delete(fileId);
+          runSignal?.removeEventListener('abort', cancel);
+          controller.abort();
+        }
+      };
+
+      const confirmVoiceUpload = async (response, size) => {
+        const {status} = response;
+        if (status === 200 || status === 201 || status === 416) {
+          const last = lastUploadedByte(response.headers);
+          const incomplete = status === 416 ? last !== undefined
+            : last === undefined ? status === 201 : last < size - 1;
+          if (incomplete) {
+            mediaStage('uploadFailed');
+            mediaStage('voiceUploadIncomplete');
+            throw new Error('voice upload incomplete');
+          }
+        }
+        if (status !== 200 && status !== 201) mediaStage('uploadFailed');
+        const result = await uploadResult(response);
+        if (Object.hasOwn(result, 'error_code')) {
+          mediaStage('uploadFailed');
+          mediaStage('voiceUploadRejected');
+          throw new Error('voice upload rejected');
+        }
+      };
+
       state.send = (chat, text) => {
-        if (!state.enabled || !state.loggedIn || String(chat) !== String(state.chat)) return Promise.reject(new Error('offline'));
+        if (!state.enabled || !state.loggedIn || !allowedChats().includes(String(chat))) return Promise.reject(new Error('offline'));
         const id = Number(chat);
         if (!Number.isSafeInteger(id)) return Promise.reject(new Error('chat'));
         return request(64, {
           chatId: id,
           message: {text: text, cid: Date.now() * 1000 + Math.floor(Math.random() * 1000), elements: [], attaches: []},
           notify: true
-        }, 'send').then(recordSent);
+        }, 'send').then(payload => recordSent(chat, payload));
       };
 
-      state.sendMedia = async (chat, kind, base64, text, fileName, mime) => {
-        if (!state.enabled || !state.loggedIn || String(chat) !== String(state.chat)) throw new Error('offline');
+      state.sendAccount = async (chat, text, run) => {
+        if (!accountActive(chat, run)) throw new Error('offline');
+        const payload = await request(64, {
+          chatId: Number(chat),
+          message: {text: text + marker, cid: Date.now() * 1000 + Math.floor(Math.random() * 1000), elements: [], attaches: []},
+          notify: true
+        }, 'send', 15000, accountSocket);
+        return recordSent(chat, payload);
+      };
+
+      state.sendMedia = async (chat, kind, base64, text, fileName, mime, durationSeconds, run = null, signal = null) => {
+        if (!state.enabled || !state.loggedIn || !allowedChats().includes(String(chat))) throw new Error('offline');
+        const socket = run ? accountSocket : null;
+        const validateRun = () => {
+          if (run && (!accountActive(chat, run) || signal.aborted)) throw new Error('offline');
+        };
+        validateRun();
+        const mediaRequest = (opcode, payload, label, timeout, boundSocket) => {
+          validateRun();
+          return request(opcode, payload, label, timeout, socket || boundSocket);
+        };
+        const upload = (url, options) => {
+          validateRun();
+          return fetch(url, run ? {...options, signal} : options);
+        };
         const id = Number(chat);
         if (!Number.isSafeInteger(id)) throw new Error('chat');
+        const diagnoseVoice = kind === 'voice' && !voiceIDRangeClaimed && voiceIDRangeActive();
+        if (diagnoseVoice) voiceIDRangeClaimed = true;
+        const fileSocket = kind === 'file' ? state.socket : null;
+        const currentFileRun = fileRun;
         const bytes = bytesFromBase64(base64);
         const type = asString(mime) || mimeOf(fileName);
+        // Telegram reports seconds; MAX's VIDEO attach duration is milliseconds.
+        const durationMs = Math.max(0, Math.round((Number(durationSeconds) || 0) * 1000));
         let attach;
         if (kind === 'photo') {
-          const ack = await request(80, {count: 1}, 'upload-url');
+          const ack = await mediaRequest(80, {count: 1}, 'upload-url');
           if (!ack || !ack.url) throw new Error('upload url');
+          mediaStage('uploadRegistered');
           const form = new FormData();
           form.append('file', new Blob([bytes], {type: type || 'image/jpeg'}), fileName || 'photo.jpg');
-          const uploaded = await uploadResult(await fetch(ack.url, {method: 'POST', body: form}));
+          const response = await upload(ack.url, {method: 'POST', body: form});
+          if (response.status !== 200 && response.status !== 201) mediaStage('uploadFailed');
+          const uploaded = await uploadResult(response);
+          mediaStage('uploaded');
           const photos = uploaded.photos;
           const token = Array.isArray(photos) ? (photos[0] && photos[0].token)
             : (photos && typeof photos === 'object' ? (Object.values(photos)[0] || {}).token : '');
           if (!token) throw new Error('photo token');
           attach = {_type: 'PHOTO', photoToken: String(token)};
         } else if (kind === 'video') {
-          const ack = await request(82, {count: 1}, 'upload-url');
+          const ack = await mediaRequest(82, {count: 1}, 'upload-url');
           const info = ack && Array.isArray(ack.info) ? ack.info[0] : null;
           const videoId = info ? bigintOrNull(info.videoId) : null;
           if (!info || !info.url || !info.token || videoId === null) throw new Error('upload info');
+          mediaStage('uploadRegistered');
           const headers = {
             'Content-Type': type || 'video/mp4',
             'Content-Disposition': 'attachment; filename=' + encodeURIComponent(fileName || 'video.mp4'),
             'Content-Range': 'bytes 0-' + (bytes.length - 1) + '/' + bytes.length
           };
-          const uploaded = await uploadResult(await fetch(info.url, {method: 'POST', headers: headers, body: bytes}));
+          const response = await upload(info.url, {method: 'POST', headers: headers, body: bytes});
+          if (response.status !== 200 && response.status !== 201) mediaStage('uploadFailed');
+          const uploaded = await uploadResult(response);
+          mediaStage('uploaded');
           attach = {_type: 'VIDEO', videoId: videoId, token: String(info.token)};
           if (uploaded && uploaded.thumbhash) attach.thumbhash = bytesFromBase64(uploaded.thumbhash);
-        } else if (kind === 'file') {
-          const ack = await request(87, {count: 1, length: bytes.length}, 'upload-url');
+        } else if (kind === 'videoNote') {
+          // Experimental native MAX circle ("видеосообщение"). The official
+          // web client registers a video-message upload (opcode 82, type 1)
+          // with the direct uploader, POSTs raw bytes as octet-stream without
+          // Content-Range, and requires a non-empty base64 thumbhash. On any
+          // direct failure it retries through the processing uploader with a
+          // fresh opcode-82 registration and a resumable POST. We mirror that
+          // fallback; a failed circle never silently downgrades to VIDEO.
+          const registerVideo = uploaderType => mediaRequest(82, {count: 1, type: 1, uploaderType: uploaderType}, 'upload-url');
+          const readVideoInfo = ack => {
+            const info = ack && Array.isArray(ack.info) ? ack.info[0] : null;
+            const videoId = info ? bigintOrNull(info.videoId) : null;
+            if (!info || !info.url || !info.token || videoId === null) throw new Error('upload info');
+            return {info: info, videoId: videoId};
+          };
+          const direct = readVideoInfo(await registerVideo(1));
+          mediaStage('uploadRegistered');
+          let directThumbhash = null;
+          try {
+            const response = await upload(direct.info.url, {method: 'POST', headers: {
+              'Content-Type': 'application/octet-stream',
+              'Content-Disposition': 'attachment; filename=' + encodeURIComponent(fileName || 'video_note.mp4')
+            }, body: bytes});
+            const uploaded = await uploadResult(response);
+            if (uploaded && uploaded.thumbhash) directThumbhash = bytesFromBase64(uploaded.thumbhash);
+          } catch (_) {
+            directThumbhash = null;
+          }
+          if (directThumbhash && directThumbhash.length > 0) {
+            mediaStage('uploaded');
+            // The official EM serializer always emits duration + wave on a
+            // videoType:1 VIDEO attach. wave is a msgpack BIN; an empty array
+            // is the official default and invents no waveform data.
+            attach = {_type: 'VIDEO', videoId: direct.videoId, token: String(direct.info.token), videoType: 1,
+                      duration: durationMs, wave: new Uint8Array(0), thumbhash: directThumbhash};
+          } else {
+            mediaStage('uploadFailed');
+            mediaStage('processingFallback');
+            const processing = readVideoInfo(await registerVideo(0));
+            mediaStage('uploadRegistered');
+            const response = await upload(processing.info.url, {method: 'POST', headers: {
+              'Content-Type': type || 'video/mp4',
+              'Content-Disposition': 'attachment; filename=' + encodeURIComponent(fileName || 'video_note.mp4'),
+              'Content-Range': 'bytes 0-' + (bytes.length - 1) + '/' + bytes.length
+            }, body: bytes});
+            await uploadResult(response);
+            mediaStage('uploaded');
+            // The processing server produces the thumbhash later. Keep the
+            // duration + wave fields the official serializer always sends.
+            attach = {_type: 'VIDEO', videoId: processing.videoId, token: String(processing.info.token), videoType: 1,
+                      duration: durationMs, wave: new Uint8Array(0)};
+          }
+        } else if (kind === 'voice') {
+          // MAX's .ogg route uses the raw uploader and waits for confirmed
+          // completion before serializing the registration's ID and token.
+          const ack = await mediaRequest(82, {count: 1, type: 2, uploaderType: 1}, 'upload-url', undefined, diagnoseVoice ? state.socket : null);
           const info = ack && Array.isArray(ack.info) ? ack.info[0] : null;
-          const fileId = info ? bigintOrNull(info.fileId) : null;
-          if (!info || !info.url || fileId === null) throw new Error('upload info');
+          const audioId = info ? bigintOrNull(info.videoId) : null;
+          // The decoder retains wide integers as bigint. Skip values that
+          // already arrived as imprecise Numbers instead of rounding them.
+          if (diagnoseVoice && voiceIDRangeActive() && audioId !== null &&
+              (typeof info.videoId !== 'number' || Number.isSafeInteger(info.videoId))) {
+            mediaStage(audioId > BigInt(Number.MAX_SAFE_INTEGER)
+              ? 'voiceIDRangeAboveSafeMax' : 'voiceIDRangeAtOrBelowSafeMax');
+          }
+          if (!info || !info.url || !info.token || audioId === null) throw new Error('upload info');
+          mediaStage('uploadRegistered');
+          const response = await upload(info.url, {method: 'POST', headers: {
+            'Content-Type': 'application/octet-stream',
+            'Content-Disposition': 'attachment; filename=' + encodeURIComponent(fileName || 'voice.ogg'),
+            'Content-Range': 'bytes 0-' + (bytes.length - 1) + '/' + bytes.length
+          }, body: bytes});
+          await confirmVoiceUpload(response, bytes.length);
+          mediaStage('uploaded');
+          attach = {_type: 'AUDIO', audioId: audioId, duration: durationMs, wave: new Uint8Array(0), token: String(info.token)};
+        } else if (kind === 'file') {
+          const ack = await mediaRequest(87, {count: 1, length: bytes.length}, 'upload-url', undefined, fileSocket);
+          if (currentFileRun !== fileRun || fileSocket !== state.socket || fileSocket?.readyState !== 1) throw new Error('offline');
+          const info = ack && Array.isArray(ack.info) ? ack.info[0] : null;
+          const fileId = fileIDOf(info?.fileId);
+          if (!info?.url || !fileId) throw new Error('upload info');
+          mediaStage('uploadRegistered');
           const headers = {
             'Content-Type': type || 'application/octet-stream',
             'Content-Disposition': 'attachment; filename=' + encodeURIComponent(fileName || 'file'),
             'Content-Range': 'bytes 0-' + (bytes.length - 1) + '/' + bytes.length
           };
-          await uploadResult(await fetch(info.url, {method: 'POST', headers: headers, body: bytes}));
-          attach = {_type: 'FILE', fileId: fileId, name: fileName || 'file'};
-          if (info.token) attach.token = String(info.token);
+          validateRun();
+          await uploadFile(fileSocket, fileId, info.url, headers, bytes, signal);
+          if (currentFileRun !== fileRun || fileSocket !== state.socket || !state.enabled || !state.loggedIn) throw new Error('offline');
+          // Fresh FILE attachments reference the processed upload by ID.
+          // The upload's Content-Disposition already supplies the filename.
+          attach = {_type: 'FILE', fileId: fileId};
         } else {
           throw new Error('media kind');
         }
-        return request(64, {
+        mediaStage('attachBuilt');
+        return mediaRequest(64, {
           chatId: id,
-          message: {text: text, cid: Date.now() * 1000 + Math.floor(Math.random() * 1000), elements: [], attaches: [attach]},
+          message: {text: run ? text + marker : text, cid: Date.now() * 1000 + Math.floor(Math.random() * 1000), elements: [], attaches: [attach]},
           notify: true
-        }, 'send-media').then(recordSent);
+        }, kind === 'voice' ? 'send-voice' : 'send-media', undefined, diagnoseVoice ? state.socket : fileSocket)
+          .then(result => {
+            if (diagnoseVoice && voiceIDRangeActive()) mediaStage('voiceIDRangeSendAccepted');
+            if (run && (result?.message?.id === undefined || result?.message?.id === null)) throw new Error('unconfirmed');
+            mediaStage('sendAccepted');
+            return recordSent(chat, result);
+          })
+          .catch(error => {
+            const reason = error && typeof error.message === 'string' ? error.message : '';
+            if (diagnoseVoice && voiceIDRangeActive()) {
+              mediaStage(reason === 'timeout' ? 'voiceIDRangeSendTimeout'
+                : reason === 'offline' ? 'voiceIDRangeSendOffline' : 'voiceIDRangeSendRejected');
+            }
+            if (reason === 'timeout' || reason === 'offline') {
+              mediaStage(reason);
+            } else {
+              // Preserve the original sendRejected code and add only a fixed
+              // allowlisted category for the opcode-64 rejection reason.
+              mediaStage('sendRejected');
+              const category = error && error.safeCategory;
+              mediaStage(category === 'WithCode' ? 'sendRejectedWithCode'
+                : category === 'WithError' ? 'sendRejectedWithError' : 'sendRejectedNoDetail');
+              if (error && error.voiceStage) mediaStage(error.voiceStage);
+            }
+            throw error;
+          });
+      };
+
+      state.sendAccountMedia = async (chat, kind, base64, text, fileName, mime, duration, run) => {
+        if (!accountActive(chat, run) || !['photo', 'video', 'videoNote', 'file'].includes(kind)) throw new Error('offline');
+        if (accountUploads.size >= 3 || base64.length > 4 * Math.ceil(16 * 1024 * 1024 / 3)) {
+          throw new Error('media limit');
+        }
+        const controller = new AbortController();
+        accountUploads.add(controller);
+        const timer = setTimeout(() => controller.abort(), 95000);
+        mediaStage('sendStarted');
+        try {
+          return await state.sendMedia(chat, kind, base64, text, fileName, mime, duration, run, controller.signal);
+        } catch (error) {
+          mediaStage('failed');
+          throw error;
+        } finally {
+          clearTimeout(timer);
+          accountUploads.delete(controller);
+        }
       };
 
       const handlePush = payload => {
         rememberContacts(payload);
         const chat = asString(payload.chatId);
-        if (chat !== asString(state.chat)) return;
+        if (!allowedChats().includes(chat)) return;
         const m = payload.message;
         if (!m || m.id === undefined || m.id === null) return;
         if (m.status === 'EDITED' || m.status === 'REMOVED' || m.status === 'SPAM' || m.updateTime) return;
         const id = asString(m.id);
-        if (state.sentIds.has(id)) return;
         const key = chat + ':' + id;
+        if (state.sentIds.has(key)) return;
         if (state.seen.has(key)) return;
         state.seen.add(key);
         if (state.seen.size > 5000) state.seen.clear();
@@ -706,6 +1516,20 @@ enum MaxMediaKind: String { case photo, video, file }
         const text = asString(m.text || m.caption || '');
         if (text.includes(marker) || text.includes('\u2063семейный-мост\u2063')) return;
         const raw = Array.isArray(m.attaches) ? m.attaches : (Array.isArray(m.attachments) ? m.attachments : []);
+        if (accountRun) {
+          // The public ANIMOJI fixture establishes the element tag, but does
+          // not establish a downloadable asset. Only send a fixed status and
+          // the message's existing plain text to the host.
+          const unsupportedNativeEmoji = Array.isArray(m.elements) && m.elements.some(e => e?.type === 'ANIMOJI');
+          if (text || raw.length || unsupportedNativeEmoji) {
+            const accountMedia = raw.slice(0, 8).map(a => mediaFromAttach(a, m, chat)).filter(Boolean);
+            const unsupportedNativeSticker = raw.some(a => a?._type === 'STICKER');
+            post({kind:'message', accountRun, chat, id, sender:senderName(m), text,
+                  hasMedia:raw.length > 0 || unsupportedNativeEmoji, accountMedia, unsupportedNativeEmoji, unsupportedNativeSticker,
+                  unsupportedMedia:unsupportedNativeEmoji || accountMedia.length !== raw.length});
+          }
+          return;
+        }
         const rawMedia = raw.map(a => mediaFromAttach(a, m, chat)).filter(Boolean);
         if (!text && !rawMedia.length) return;
         const initialSender = senderName(m);
@@ -728,35 +1552,63 @@ enum MaxMediaKind: String { case photo, video, file }
 
       const onFrame = (f, type, ws) => {
         if (!f) return;
+        const pending = state.pending.get(f.seq);
+        if (pending && pending.opcode === f.opcode && pending.boundSocket) {
+          settle(f, ws);
+          return;
+        }
+        if (accountGroupDiscovery && f.opcode === 53 && f.seq < 0) return;
+        if (f.cmd === 0 && f.opcode === 136) {
+          const payload = f.payload;
+          const upload = fileUploads.get(fileIDOf(payload?.fileId));
+          const error = payload?.error;
+          if (upload?.socket === ws && (error === undefined || typeof error === 'string')) {
+            upload.finish(error ? 'fileProcessingRejected' : '');
+            return;
+          }
+        }
         wire(f, type);
         const p = f.payload && typeof f.payload === 'object' ? f.payload : {};
-        if (settle(f)) return;
+        if (settle(f, ws)) return;
 
         if (f.cmd === 1 && f.opcode === 6) {
           post({kind:'debug', stage:'init'});
           return;
         }
         if (f.cmd === 1 && (f.opcode === 19 || f.opcode === 23)) {
+          if (accountGroupDiscovery && (ws?.readyState !== 1 ||
+              (lastAccountLogin?.socket === ws && lastAccountLogin.seq === f.seq && lastAccountLogin.opcode === f.opcode))) return;
           state.loggedIn = true;
           if (ws) state.socket = ws;
           rememberContacts(p);
           fetchContacts(contactIdsFromChats(p.chats)).catch(() => {});
-          post({kind:'ready', opcode:f.opcode, groups: applyGroups(p.chats, 'groups')});
-          state.refreshGroups().catch(() => {});
+          if (accountGroupDiscovery) {
+            lastAccountLogin = {socket: ws, seq: f.seq, opcode: f.opcode};
+            availableAccountGroups.clear();
+            state.cancelAccountGroupDiscovery();
+            post({kind:'ready', opcode:f.opcode, accountSession: ++groupSession});
+          } else {
+            post({kind:'ready', opcode:f.opcode, groups: applyGroups(p.chats, 'groups')});
+            state.refreshGroups().catch(() => {});
+          }
           return;
         }
         if (f.cmd === 3 && (f.opcode === 19 || f.opcode === 23)) {
+          if (accountGroupDiscovery && state.loggedIn && ws !== state.socket) return;
           state.loggedIn = false;
+          lastAccountLogin = undefined;
+          availableAccountGroups.clear();
+          state.cancelAccountGroupDiscovery();
           post({kind:'login-error', code:String(p.error || 'login')});
           return;
         }
         if (f.cmd === 1 && f.opcode === 53) {
           rememberContacts(p);
           fetchContacts(contactIdsFromChats(p.chats)).catch(() => {});
-          applyGroups(p.chats, 'groups');
+          if (!accountGroupDiscovery) applyGroups(p.chats, 'groups');
           return;
         }
-        if (f.cmd === 0 && f.opcode === 128 && state.enabled) {
+        if (f.cmd === 0 && f.opcode === 128 && state.enabled && (!accountRun || ws === accountSocket)) {
           handlePush(p);
         }
       };
@@ -794,10 +1646,17 @@ enum MaxMediaKind: String { case photo, video, file }
           this.addEventListener('message', e => { handleMessage(e, this); });
           this.addEventListener('close', () => {
             state.sockets.delete(this);
+            if (this === accountSocket) cancelAccountUploads();
+            for (const upload of fileUploads.values()) {
+              if (upload.socket === this) upload.cancel();
+            }
             if (state.socket === this) {
               state.socket = Array.from(state.sockets).find(s => s.readyState === 1) || null;
               state.enabled = false;
               state.loggedIn = false;
+              lastAccountLogin = undefined;
+              availableAccountGroups.clear();
+              state.cancelAccountGroupDiscovery();
               post({kind:'disconnected'});
             }
           });
@@ -806,15 +1665,16 @@ enum MaxMediaKind: String { case photo, video, file }
 
       state.__test = {decode: decodeMsgpack, encode: encodeMsgpack, parse: parseFrame, frame: makeFrame, lz4: lz4Decompress, groups: groupsOf, mimeOf: mimeOf};
     })();
-    """#
+"""#
 }
 struct MaxPanel: NSViewRepresentable {
     let web: MaxWeb
     func makeNSView(context: Context) -> WKWebView {
         let view = web.view
-        web.autoLoad()
         view.frame = NSRect(x: 0, y: 0, width: 100, height: 100)
         view.autoresizingMask = [.width, .height]
+        // Loading publishes state, so start after SwiftUI returns from mounting.
+        Task { @MainActor in web.autoLoad() }
         return view
     }
     func updateNSView(_ nsView: WKWebView, context: Context) {

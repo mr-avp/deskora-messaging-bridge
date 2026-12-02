@@ -125,6 +125,9 @@ struct TelegramIncomingMedia {
     let fileName: String
     let mimeType: String
     let byteCount: Int?
+    /// Telegram `video_note.duration`/`video.duration` in seconds. MAX's wire
+    /// duration for a video message is milliseconds, so the relay converts it.
+    let duration: Int?
 
     var maxKind: MaxMediaKind {
         switch kind {
@@ -133,12 +136,13 @@ struct TelegramIncomingMedia {
             return mimeType.lowercased().contains("gif") ? .file : .video
         case .video:
             return mimeType.lowercased().contains("gif") ? .file : .video
-        // MAX's native voice/circle attach semantics are not verified for the
-        // web client, so the playable bytes are relayed through the proven FILE
-        // (Opus/Ogg) and ordinary VIDEO (MP4) upload paths. This is a deliberate
-        // fallback: it does not claim a native voice bubble or a round circle.
+        // Telegram voice recordings use the same MAX FILE path as documents.
         case .voice: return .file
-        case .videoNote: return .video
+        // Telegram's round video note maps to a distinct kind so the relay can
+        // use MAX's native circle path (opcode 82, type 1,
+        // VIDEO + videoType 1). A failed circle upload fails visibly; it never
+        // silently downgrades to an ordinary VIDEO.
+        case .videoNote: return .videoNote
         case .document: return .file
         }
     }
@@ -154,12 +158,14 @@ struct TelegramIncomingMedia {
             return make(kind: .video, object: video,
                         fallbackName: "video.mp4", fallbackMime: "video/mp4", id: id)
         }
-        // Telegram voice notes are Opus/Ogg and normally carry no file_name or
-        // mime_type. The fallback name gives the MAX upload a correct MIME hint.
+        // Deliver Telegram voice recordings with the name and MIME for Ogg playback.
         if let voice = message["voice"] as? [String: Any],
            let id = voice["file_id"] as? String, !id.isEmpty {
-            return make(kind: .voice, object: voice,
-                        fallbackName: "voice.ogg", fallbackMime: "audio/ogg", id: id)
+            return TelegramIncomingMedia(
+                kind: .voice, fileID: id, fileName: "voice.ogg", mimeType: "audio/ogg",
+                byteCount: (voice["file_size"] as? NSNumber)?.intValue,
+                duration: (voice["duration"] as? NSNumber)?.intValue
+            )
         }
         // Round video notes are MP4 with no file_name in the Bot API.
         if let videoNote = message["video_note"] as? [String: Any],
@@ -193,12 +199,14 @@ struct TelegramIncomingMedia {
         let mime = (object["mime_type"] as? String).flatMap { $0.isEmpty ? nil : $0 }
             ?? MediaInfo.mimeType(fileName: name)
         let size = (object["file_size"] as? NSNumber)?.intValue
+        let duration = (object["duration"] as? NSNumber)?.intValue
         return TelegramIncomingMedia(
             kind: kind,
             fileID: id,
             fileName: name,
             mimeType: mime.isEmpty ? fallbackMime : mime,
-            byteCount: size
+            byteCount: size,
+            duration: duration
         )
     }
 }

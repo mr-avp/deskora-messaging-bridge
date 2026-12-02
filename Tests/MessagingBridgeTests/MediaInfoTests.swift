@@ -115,7 +115,8 @@ final class MediaInfoTests: XCTestCase {
         XCTAssertEqual(media.fileName, "voice.ogg", "voice has no file_name; the fallback must be a playable .ogg")
         XCTAssertEqual(media.mimeType, "audio/ogg")
         XCTAssertEqual(media.byteCount, 4096)
-        XCTAssertEqual(media.maxKind.rawValue, "file", "MAX has no verified native voice attach; use the FILE fallback")
+        XCTAssertEqual(media.duration, 7)
+        XCTAssertEqual(media.maxKind, .file)
     }
 
     func testIncomingVoiceWithoutMimeFallsBackToOgg() throws {
@@ -124,7 +125,7 @@ final class MediaInfoTests: XCTestCase {
         ]))
         XCTAssertEqual(media.fileName, "voice.ogg")
         XCTAssertEqual(media.mimeType, "audio/ogg")
-        XCTAssertEqual(media.maxKind.rawValue, "file")
+        XCTAssertEqual(media.maxKind, .file)
     }
 
     func testIncomingVideoNoteIsParsedWithMP4Metadata() throws {
@@ -140,7 +141,27 @@ final class MediaInfoTests: XCTestCase {
         XCTAssertEqual(media.fileName, "video_note.mp4")
         XCTAssertEqual(media.mimeType, "video/mp4")
         XCTAssertEqual(media.byteCount, 8192)
-        XCTAssertEqual(media.maxKind.rawValue, "video", "fall back to an ordinary MAX video, not a native circle")
+        XCTAssertEqual(media.duration, 12, "Telegram video_note.duration must reach the native-circle attach")
+        XCTAssertEqual(media.maxKind.rawValue, "videoNote", "a Telegram round note must use the distinct native-circle kind")
+    }
+
+    func testOnlyVideoNoteUsesTheNativeCircleKind() throws {
+        let note = try XCTUnwrap(TelegramIncomingMedia.parse(["video_note": ["file_id": "N"]]))
+        XCTAssertEqual(note.maxKind, .videoNote)
+        let video = try XCTUnwrap(TelegramIncomingMedia.parse(["video": ["file_id": "V"]]))
+        XCTAssertEqual(video.maxKind, .video, "ordinary video must not become a circle")
+        let voice = try XCTUnwrap(TelegramIncomingMedia.parse(["voice": ["file_id": "S"]]))
+        XCTAssertEqual(voice.maxKind, .file)
+        let document = try XCTUnwrap(TelegramIncomingMedia.parse(["document": ["file_id": "D"]]))
+        XCTAssertEqual(document.maxKind, .file)
+        let audioDocument = try XCTUnwrap(TelegramIncomingMedia.parse([
+            "document": ["file_id": "AD", "file_name": "song.ogg", "mime_type": "audio/ogg"]
+        ]))
+        XCTAssertEqual(audioDocument.maxKind, .file, "an ordinary audio document must keep the FILE path")
+        let animation = try XCTUnwrap(TelegramIncomingMedia.parse([
+            "animation": ["file_id": "A", "mime_type": "image/gif"]
+        ]))
+        XCTAssertEqual(animation.maxKind, .file, "GIF animation must stay on the FILE path")
     }
 
     func testIncomingVideoNoteWinsOverDocument() throws {
