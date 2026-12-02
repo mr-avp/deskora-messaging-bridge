@@ -54,8 +54,9 @@ cat > "$app/Contents/Info.plist" <<'PLIST'
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
 <key>CFBundleIdentifier</key><string>local.messaging-bridge</string>
-<key>CFBundleName</key><string>MessagingBridge</string>
-<key>CFBundleDisplayName</key><string>Мост сообщений</string>
+<key>CFBundleName</key><string>Deskora Messaging Bridge</string>
+<key>CFBundleDevelopmentRegion</key><string>ru</string>
+<key>CFBundleDisplayName</key><string>Deskora Messaging Bridge</string>
 <key>CFBundleExecutable</key><string>MessagingBridge</string>
 <key>CFBundleIconFile</key><string>MessagingBridge</string>
 <key>CFBundlePackageType</key><string>APPL</string>

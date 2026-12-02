@@ -1,5 +1,64 @@
 import Foundation
 
+/// Fixed, content-free codes for the Telegram → MAX media send path.
+/// Only these raw values may be persisted: never URLs, response bodies,
+/// file IDs, chat IDs, names or message text.
+enum RelayStage: String, Codable, CaseIterable {
+    case parsed
+    case downloaded
+    case sendStarted
+    case sendSucceeded
+    case uploadRegistered
+    case uploaded
+    case uploadFailed
+    case filePostIncomplete
+    case filePostRejected
+    case fileProcessingConfirmed
+    case fileProcessingRejected
+    case fileProcessingTimeout
+    case processingFallback
+    case attachBuilt
+    case sendAccepted
+    case sendRejected
+    // Fixed rejection categories and exact allowlisted protocol identifiers.
+    case sendRejectedWithCode
+    case sendRejectedWithError
+    case sendRejectedNoDetail
+    case voiceUploadIncomplete
+    case voiceUploadRejected
+    case voiceSendAckWithError
+    case voiceSendUnknownError
+    case voiceSendRestricted = "voiceSend.error.user.restricted.send"
+    case voiceSendForwardNotAllowed = "voiceSend.chat.send.msg.no.permission.because.forwardNotAllowed"
+    case voiceSendCommentsBlocked = "voiceSend.comments.channel.send.msg.no.permission.because.blocked"
+    case voiceSendServiceUnavailable = "voiceSend.service.unavailable"
+    case voiceIDRangeArmed
+    case voiceIDRangeAtOrBelowSafeMax
+    case voiceIDRangeAboveSafeMax
+    case voiceIDRangeSendAccepted
+    case voiceIDRangeSendRejected
+    case voiceIDRangeSendTimeout
+    case voiceIDRangeSendOffline
+    case offline
+    case timeout
+    case failed
+    case unknown
+
+    var title: String { L10n.text("relay_stage.\(rawValue)") }
+
+    var isFailure: Bool {
+        switch self {
+        case .uploadFailed, .filePostIncomplete, .filePostRejected, .fileProcessingRejected,
+             .fileProcessingTimeout, .sendRejected, .sendRejectedWithCode, .sendRejectedWithError,
+             .sendRejectedNoDetail, .voiceUploadIncomplete, .voiceUploadRejected, .voiceSendAckWithError,
+             .voiceSendUnknownError, .voiceSendRestricted, .voiceSendForwardNotAllowed,
+             .voiceSendCommentsBlocked, .voiceSendServiceUnavailable, .voiceIDRangeSendRejected,
+             .voiceIDRangeSendTimeout, .voiceIDRangeSendOffline, .offline, .timeout, .failed: return true
+        default: return false
+        }
+    }
+}
+
 @MainActor
 final class EventLog: ObservableObject {
     enum Level: String, Codable, CaseIterable {
@@ -7,6 +66,8 @@ final class EventLog: ObservableObject {
         case info
         case warning
         case error
+
+        var title: String { L10n.text("journal.level.\(rawValue)") }
     }
 
     enum RecoveryErrorCategory: String, Codable, CaseIterable {
@@ -17,6 +78,8 @@ final class EventLog: ObservableObject {
         case authentication
         case rateLimit
         case unknown
+
+        var title: String { L10n.text("recovery_error.\(rawValue)") }
     }
 
     enum Event: Codable, Equatable, Hashable {
@@ -33,6 +96,7 @@ final class EventLog: ObservableObject {
         case recoverySuccess
         case recoveryBlocked
         case recoveryError(RecoveryErrorCategory)
+        case relayStage(RelayStage)
 
         var recoveryCategory: RecoveryErrorCategory? {
             switch self {
@@ -43,19 +107,20 @@ final class EventLog: ObservableObject {
 
         var displayText: String {
             switch self {
-            case .appStart: return "Запуск приложения"
-            case .appQuit: return "Завершение приложения"
-            case .bridgeStart: return "Запуск моста"
-            case .bridgeStop: return "Остановка моста"
-            case .bridgeStopManual: return "Ручная остановка моста"
-            case .maxConnect: return "MAX подключён"
-            case .maxDisconnect: return "MAX отключён"
-            case .telegramConnect: return "Telegram подключён"
-            case .telegramDisconnect: return "Telegram отключён"
-            case .recoveryAttempt: return "Попытка восстановления"
-            case .recoverySuccess: return "Восстановление успешно"
-            case .recoveryBlocked: return "Восстановление заблокировано"
-            case .recoveryError(let category): return "Ошибка восстановления: \(category.rawValue)"
+            case .appStart: return L10n.text("app_started")
+            case .appQuit: return L10n.text("app_exited")
+            case .bridgeStart: return L10n.text("bridge_started")
+            case .bridgeStop: return L10n.text("journal.bridge_stopped")
+            case .bridgeStopManual: return L10n.text("bridge_stopped_by_the_user")
+            case .maxConnect: return L10n.text("max_connected_2")
+            case .maxDisconnect: return L10n.text("max_disconnected_2")
+            case .telegramConnect: return L10n.text("telegram_connected_2")
+            case .telegramDisconnect: return L10n.text("telegram_disconnected")
+            case .recoveryAttempt: return L10n.text("recovery_attempt")
+            case .recoverySuccess: return L10n.text("recovery_succeeded")
+            case .recoveryBlocked: return L10n.text("recovery_blocked")
+            case .recoveryError(let category): return L10n.text("recovery_failed_1", category.title)
+            case .relayStage(let stage): return L10n.text("relay_1", stage.title)
             }
         }
 
@@ -74,6 +139,7 @@ final class EventLog: ObservableObject {
             case .recoverySuccess: return "recoverySuccess"
             case .recoveryBlocked: return "recoveryBlocked"
             case .recoveryError: return "recoveryError"
+            case .relayStage: return "relayStage"
             }
         }
 
@@ -82,6 +148,8 @@ final class EventLog: ObservableObject {
             switch self {
             case .recoveryError(let category):
                 try container.encode("recoveryError.\(category.rawValue)")
+            case .relayStage(let stage):
+                try container.encode("relayStage.\(stage.rawValue)")
             default:
                 try container.encode(caseName)
             }
@@ -94,6 +162,11 @@ final class EventLog: ObservableObject {
                 let categoryRaw = String(raw.dropFirst("recoveryError.".count))
                 let category = RecoveryErrorCategory(rawValue: categoryRaw) ?? .unknown
                 self = .recoveryError(category)
+                return
+            }
+            if raw.hasPrefix("relayStage.") {
+                let code = String(raw.dropFirst("relayStage.".count))
+                self = .relayStage(RelayStage(rawValue: code) ?? .unknown)
                 return
             }
             switch raw {

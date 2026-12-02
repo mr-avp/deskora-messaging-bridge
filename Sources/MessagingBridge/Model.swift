@@ -1,5 +1,6 @@
 import SwiftUI
 import AppKit
+import ServiceManagement
 
 struct Group: Identifiable, Hashable { let id: String; let title: String }
 struct BridgeConnection: Identifiable, Codable, Hashable {
@@ -10,22 +11,164 @@ struct BridgeConnection: Identifiable, Codable, Hashable {
     var maxTitle: String?
     var tgTitle: String?
 }
+
+/// Opt-in two-route prototype. Pairs live in a dedicated UserDefaults key so
+/// the ordinary saved route and every existing setting stay byte-for-byte
+/// unchanged. IDs are only ever taken from explicit UI selection of discovered
+/// groups — never matched by title and never derived from live traffic.
+struct ExperimentalPair: Identifiable, Codable, Hashable {
+    var id: UUID = UUID()
+    var maxID: String
+    var tgID: String
+    var maxTitle: String?
+    var tgTitle: String?
+    var title: String { "\(maxTitle ?? maxID) ↔ \(tgTitle ?? tgID)" }
+    static func validate(_ pairs: [ExperimentalPair]) -> Bool {
+        guard pairs.count == 2 else { return false }
+        let maxIDs = pairs.map(\.maxID)
+        let tgIDs = pairs.map(\.tgID)
+        guard Set(maxIDs).count == 2, Set(tgIDs).count == 2 else { return false }
+        return pairs.allSatisfy { MaxWeb.validatedChatID($0.maxID) != nil && !$0.tgID.isEmpty }
+    }
+}
+
+enum ExperimentalTwoRoutes {
+    static let flag = "--experimental-two-routes"
+    static let pairsKey = "messaging-bridge.experimental-two-routes.pairs"
+    static func isRequested(arguments: [String] = CommandLine.arguments) -> Bool {
+        arguments.contains(flag)
+    }
+}
+
+/// One unit of work in a per-route queue. Text and media stay separate so a
+/// mixed message can deliver media with its caption and then any extra text
+/// parts, exactly like the single-route workers. Each case carries everything
+/// needed to target *this* pair's chat; no global `maxID`/`tgID` is ever used.
+enum TwoRouteWork {
+    case tgText(String)
+    case tgMedia(media: TelegramIncomingMedia, author: String, text: String)
+    case maxText(sender: String, text: String)
+    case maxMedia(sender: String, text: String, media: [RelayMedia])
+}
+
+/// A Telegram attachment that exceeds the Bot API download limit is reported
+/// with an explicit status, never counted as a successful relay.
+enum ExperimentalRelayError: Error {
+    case attachmentTooBig
+}
+
+/// Per-route queues, dedupe sets and failure flags. A failure in one state
+/// never touches the other state's queues or tasks.
+@MainActor final class TwoRouteState {
+    var tgToMax: [TwoRouteWork] = []
+    var maxToTg: [TwoRouteWork] = []
+    var seenTG = Set<String>()
+    var seenMAX = Set<String>()
+    var tgFailed = false
+    var maxFailed = false
+    var skipped = 0
+    var sent = 0
+    var tasks: [Task<Void, Never>] = []
+}
+
 enum RelayMediaKind: String { case photo, video, file }
 struct RelayMedia { let kind: RelayMediaKind; let url: String; let name: String?; let mime: String? }
 struct RelayMessage { let id: String; let chat: String; let sender: String; let text: String; let media: [RelayMedia] }
+protocol LoginItemService {
+    var status: SMAppService.Status { get }
+    func register() throws
+    func unregister() throws
+}
+
+extension SMAppService: LoginItemService {}
+
+enum MaxPageLoad: Equatable {
+    case idle, requested, loading, committed, finished
+    case failed(MaxNavigationFailure)
+    case recovering(attempt: Int, waiting: Bool)
+    case recoveryExhausted, recoveryCancelled
+
+    var title: String? {
+        switch self {
+        case .idle: return nil
+        case .requested: return L10n.text("max_page_load_requested")
+        case .loading: return L10n.text("opening_the_max_sign_in_page")
+        case .committed: return L10n.text("the_max_page_responded_and_is_loading")
+        case .finished: return L10n.text("the_max_page_loaded_sign_in_to")
+        case .failed(let reason): return L10n.text("could_not_load_the_max_page_1", reason.title)
+        case .recovering(let attempt, let waiting):
+            return waiting ? L10n.text("waiting_to_recover_max_next_attempt_1", attempt)
+                : L10n.text("recovering_max_attempt_1_of_3", attempt)
+        case .recoveryExhausted: return L10n.text("automatic_recovery_attempts_for_max_are_exhausted")
+        case .recoveryCancelled: return L10n.text("automatic_max_recovery_was_cancelled")
+        }
+    }
+
+    var canRetry: Bool {
+        switch self {
+        case .failed, .recovering(_, waiting: true), .recoveryExhausted, .recoveryCancelled: return true
+        default: return false
+        }
+    }
+}
+
 @MainActor final class Model: ObservableObject {
-    static let shared = Model()
+    static let shared: Model = {
+        let keychain = KeychainSecretStore()
+        return Model(accountSecretStore: keychain,
+                     botSecretStore: BotTokenStore(keychain: keychain, defaults: .standard,
+                                                   legacyDefaults: UserDefaults(suiteName: "local.family-relay")),
+                     loginItem: SMAppService.mainApp,
+                     legacyLoginAgent: FileManager.default.homeDirectoryForCurrentUser
+                         .appendingPathComponent("Library/LaunchAgents/local.messaging-bridge.plist"))
+    }()
     @Published var token = ""
+    @Published var rememberBotToken = false
+    @Published private(set) var savedBotToken: RememberedCredential<String>
+    @Published private var botAPIReachable = false
+    @Published private var botBridgeFailed = false
+    @Published private var loadedBotMAXIDs: Set<String>?
+    @Published private var loadedBotTelegramIDs: Set<String>?
+
+    var botMaxAvailability: GroupAvailability { .init(count: loadedBotMAXIDs?.count) }
+    var botTelegramAvailability: GroupAvailability { .init(count: loadedBotTelegramIDs?.count) }
+
+    @Published private var botConnecting = false
+    @Published private var botConnectionIssue: ServiceConnection?
+
+    var botConnectionState: ServiceConnection {
+        if botConnecting { return .connecting }
+        if botAPIReachable && hasTelegram { return .connected }
+        if let botConnectionIssue { return botConnectionIssue }
+        if hasTelegram { return .error }
+        return .disconnected
+    }
+
+    var botConnectionTitle: String { botConnectionState.title }
+
+    var botBridgePhase: BridgePhase {
+        if running { return maxReady && botAPIReachable ? .running : .waiting }
+        if recovering { return .recovering }
+        if startupID != nil { return .waiting }
+        return botBridgeFailed ? .error : .stopped
+    }
+
+    var botBridgeStarting: Bool { startupID != nil }
+    var canStopBotBridge: Bool { running || recovering || botBridgeStarting }
+    var canRestartBotBridge: Bool { canStopBotBridge && startupID == nil && canStart }
+    var canManageBotCredentials: Bool { !canStopBotBridge && !busy }
+
     @Published var maxGroups: [Group] = []
     @Published var tgGroups: [Group] = []
     @Published var connections: [BridgeConnection] = []
     @Published var connectionID: UUID? = nil
     @Published var maxID = ""
     @Published var tgID = ""
-    @Published var status = "Войдите в MAX и подключите Telegram-бота."
+    @Published var status = L10n.text("sign_in_to_max_and_connect_a")
     @Published var running = false
     @Published var busy = false
     @Published var maxReady = false
+    private var accountMAXSession: Int?
     @Published var maxEvents = 0
     @Published var readyCount = 0
     @Published var readySocketGen = 0
@@ -41,29 +184,145 @@ struct RelayMessage { let id: String; let chat: String; let sender: String; let 
     @Published var count = 0
     @Published var sessionRelayCount = 0
     @Published var lastSuccessfulRelayAt: Date? = nil
-    @Published var autoStart = false
+    var autoStart: Bool { loginItemStatus == .enabled }
+    @Published private(set) var loginItemStatus: SMAppService.Status = .notFound
+    @Published private(set) var loginItemError: String?
+    @Published private(set) var hasLegacyLoginAgent = false
+    private let loginItem: LoginItemService?
+    private let legacyLoginAgent: URL?
+    @Published private(set) var maxPageLoad: MaxPageLoad = .idle
+    private static let maxProcessRetryDelays: [Duration] = [.seconds(1), .seconds(3), .seconds(10)]
+    private var maxProcessRetryTask: Task<Void, Never>?
+    private var maxProcessRetryAttempts = 0
+    private var recentMAXProcessRetries: [ContinuousClock.Instant] = []
+    private var recoveringTerminatedMAX = false
+    @Published private var maxAuthRejected = false
+    private var botMAXHasAuthenticated = false
+    var sleepBeforeMAXProcessRetry: (Duration) async throws -> Void = { try await Task.sleep(for: $0) }
     @Published var autoRelay = false
     @Published var autoRecover = false
     @Published var autoOpenChat = false
     @Published var recovering = false
     @Published var selectedSection: AppSection = .bridge
     @Published var maxPanelVisible: Bool = true
-    @Published var settingsPane: SettingsPane = .connections
-    @Published var informationPane: InformationPane = .about
+    @Published var settingsPane: SettingsPane = .status
+    /// The mode the UI, menu and window navigation target. Persisted immediately
+    /// on change; defaults to `.account` only when no saved selection exists.
+    @Published private(set) var selectedMode: AccountTwoRoutes.Mode
+    /// Non-nil while a confirmation to stop the running bridge is pending.
+    @Published var pendingModeSwitch: AccountTwoRoutes.Mode?
+    /// Test seam: lets isolated tests simulate a running bridge for either mode
+    /// without touching real engines/sessions (never used in production).
+    var bridgeRunningOverride: ((AccountTwoRoutes.Mode) -> Bool)?
+
+    // MARK: Opt-in two-route text prototype (separate flag, separate storage)
+    /// True only when launched with `--experimental-two-routes`. Default stopped.
+    @Published var experimentalEnabled = false
+    @Published var experimentalPairs: [ExperimentalPair] = []
+    @Published var experimentalRunning = false
+    @Published var experimentalStatus = L10n.text("experiment_stopped_start_it_manually")
+    @Published var experimentalRouteStatus: [String] = [L10n.text("route_a_waiting"), L10n.text("route_b_waiting")]
+    @Published var experimentalSkipped: [Int] = [0, 0]
+    @Published var experimentalSent: [Int] = [0, 0]
+    @Published var experimentalMaxIDs: [String] = ["", ""]
+    @Published var experimentalTGIDs: [String] = ["", ""]
+    private var experimentalStates: [TwoRouteState] = []
+    private var experimentalPoll: Task<Void, Never>?
+    private var experimentalRunID = UUID()
+    private var experimentalOffset = 0
+    private var experimentalStarted = 0
+
+    // The transport engines always exist; `accountEnabled` mirrors the selected
+    // mode so every existing policy gate (start/stop/credentials/MAX wiring)
+    // follows the mode chosen in Settings instead of a launch-only decision.
+    var accountEnabled: Bool
+    var runtimeMode: AccountTwoRoutes.Mode { selectedMode }
+    var runtimeModeTitle: String { selectedMode == .account ? AccountTwoRoutes.Mode.account.title : AccountTwoRoutes.Mode.bot.title }
+    // Single "Bridge" tab for both transports.
+    var runtimeSection: AppSection { .bridge }
+
+    func isSectionAvailable(_ section: AppSection) -> Bool { true }
+
+    /// Persisted, immediately effective mode selection. The confirmation gate
+    /// for a running bridge lives in the UI (`selectMode` only arms the
+    /// switch); `confirmModeSwitch` performs it. A switch never starts the
+    /// newly selected mode — the manual stop below sets `userStopped`, which
+    /// is exactly the latch that blocks auto-start/recovery until the user
+    /// explicitly starts the new mode.
+    func selectMode(_ mode: AccountTwoRoutes.Mode) {
+        guard mode != selectedMode else { pendingModeSwitch = nil; return }
+        guard !bridgeRunning(for: selectedMode) else {
+            pendingModeSwitch = mode
+            return
+        }
+        performModeSwitch(to: mode)
+    }
+
+    func confirmModeSwitch() {
+        guard let mode = pendingModeSwitch else { return }
+        performModeSwitch(to: mode)
+    }
+
+    func cancelModeSwitch() {
+        pendingModeSwitch = nil
+    }
+
+    private func bridgeRunning(for mode: AccountTwoRoutes.Mode) -> Bool {
+        if let override = bridgeRunningOverride { return override(mode) }
+        return mode == .account ? account.running : running
+    }
+
+    private func performModeSwitch(to mode: AccountTwoRoutes.Mode) {
+        let old = selectedMode
+        stopBridgeBeforeModeSwitch(old)
+        selectedMode = mode
+        accountEnabled = (mode == .account)
+        account.setEnabled(accountEnabled)
+        max.accountGroupDiscovery = accountEnabled
+        AccountTwoRoutes.setMode(mode, defaults: defaults)
+        // The stopped bridge was stopped by the user; the new mode never
+        // auto-starts (existing `userStopped` latch blocks auto-start/recovery).
+        userStopped = true
+        pendingModeSwitch = nil
+    }
+
+    private func stopBridgeBeforeModeSwitch(_ mode: AccountTwoRoutes.Mode) {
+        switch mode {
+        case .account: account.stopByUser(reason: L10n.text("mode_switch_stop_telegram_account_bridge"))
+        case .bot:
+            if experimentalRunning { stopExperimentalByUser() }
+            else { stopByUser(L10n.text("mode_switch_stop_telegram_bot_bridge")) }
+        }
+    }
+
+    func chooseModeForNextLaunch(_ mode: AccountTwoRoutes.Mode) {
+        selectMode(mode)
+    }
+
+    let account: AccountTwoRouteBridge
     let eventLog: EventLog
+    /// Only used in the account experiment: decides when the embedded MAX panel
+    /// should hide after real authentication, without ever tearing down the
+    /// webview. Driven by the same `ready`/`disconnected` events as the relay.
+    private var accountPanelPolicy = MaxPanelAutoHidePolicy()
+    /// Set once by `AppDelegate` so every hide/show goes through the single
+    /// window-sizing entry point. Tests inject a recorder instead. This is
+    /// never `NSApp.delegate` (which is the SwiftUI adaptor, not `AppDelegate`).
+    var maxPanelVisibilityRequest: ((Bool) -> Void)?
     var autoRecovery: Bool { get { autoRecover } set { setAutoRecover(newValue) } }
     var isRecovering: Bool { recovering }
     var recoveryBackoff: RecoveryBackoff { RecoveryBackoff() }
     @Published var recoveryAttempt = 0
     let max: MaxWeb
     var telegram: Telegram?
+    var makeTelegram: (String) -> Telegram = { Telegram(token: $0) }
     private let downloadSession = URLSession(configuration: .ephemeral)
     private var poll: Task<Void, Never>?
     private var deliver: Task<Void, Never>?
     private var queue: [RelayMessage] = []
     private var seen = Set<String>()
     private var runID = UUID()
-    private var startupID: UUID?
+    @Published private var startupID: UUID?
     private var offset = 0
     private var didAutoStart = false
     private var userStopped = false
@@ -73,18 +332,57 @@ struct RelayMessage { let id: String; let chat: String; let sender: String; let 
     /// The async "disable MAX relay" issued by stop(). start() awaits it before
     /// re-enabling so a late disable cannot land after our enable.
     private var disableTask: Task<Void, Never>?
+    private var enableTask: Task<Void, Error>?
     private var recoveryGeneration: Int = 0
     private var wakeObserver: NSObjectProtocol?
     private let defaults: UserDefaults
-    init(defaults: UserDefaults = .standard, eventLog: EventLog? = nil, max: MaxWeb? = nil) {
+    @Published var preferredLanguage: AppLanguage {
+        didSet { preferredLanguage.save(to: defaults) }
+    }
+    let voiceIDRangeDiagnostic: Bool
+    private var didArmVoiceIDRange = false
+
+    init(defaults: UserDefaults = .standard, eventLog: EventLog? = nil, max: MaxWeb? = nil, voiceIDRangeDiagnostic: Bool = false,
+         experimentalEnabled: Bool? = nil, accountEnabled: Bool? = nil,
+         accountJournal: AccountTwoRoutesJournal? = nil,
+         accountSecretStore: SecretStore? = nil, botSecretStore: SecretStore? = nil,
+         loginItem: LoginItemService? = nil, legacyLoginAgent: URL? = nil) {
         self.defaults = defaults
+        self.preferredLanguage = AppLanguage.load(from: defaults)
+        self.loginItem = loginItem
+        self.legacyLoginAgent = legacyLoginAgent
+        self.savedBotToken = .init(store: botSecretStore, account: "telegram-bot-token")
+        self.voiceIDRangeDiagnostic = voiceIDRangeDiagnostic
+        let savedMode = AccountTwoRoutes.currentMode(defaults: defaults)
+        self.selectedMode = savedMode
+        let useAccount = accountEnabled ?? (savedMode == .account)
+        self.accountEnabled = useAccount
+        self.experimentalEnabled = !useAccount && (experimentalEnabled ?? ExperimentalTwoRoutes.isRequested())
         self.eventLog = eventLog ?? EventLog()
         self.max = max ?? MaxWeb()
+        self.max.accountGroupDiscovery = useAccount
+        self.account = AccountTwoRouteBridge(defaults: defaults, max: self.max,
+                                             enabled: useAccount, journal: accountJournal,
+                                             secretStore: accountSecretStore)
+        self.account.setEnabled(useAccount)
+        self.account.maxReadyProvider = { [weak self] in self?.maxReady ?? false }
         self.max.onMessage = { [weak self] data in
             self?.receive(data)
         }
-        loadConnections()
+        if useAccount {
+            self.max.onContentProcessTerminated = { [weak self] in
+                self?.recoverTerminatedMAXProcess()
+            }
+        }
+        selectedSection = runtimeSection
+        if useAccount {
+            status = L10n.text("sign_in_to_max_instruction")
+        } else {
+            loadConnections()
+            loadExperimentalPairs()
+        }
         loadSettings()
+        refreshLoginItemStatus()
         // Cold start: arm the target before AppDelegate calls openMAX(), so the
         // very first navigation already uses the saved connection when opted in.
         syncAutoOpenTarget()
@@ -96,7 +394,7 @@ struct RelayMessage { let id: String; let chat: String; let sender: String; let 
         guard let id = connectionID else { return nil }
         return connections.first(where: { $0.id == id }).flatMap { MaxWeb.validatedChatID($0.maxID) }
     }
-    private var autoOpenTarget: String? { autoOpenChat ? savedMaxID : nil }
+    private var autoOpenTarget: String? { !accountEnabled && autoOpenChat ? savedMaxID : nil }
     private func syncAutoOpenTarget() {
         max.setDesiredChatID(autoOpenTarget)
     }
@@ -105,7 +403,7 @@ struct RelayMessage { let id: String; let chat: String; let sender: String; let 
     /// The manual target is armed only for this load and immediately replaced
     /// by the policy-derived target, so later automatic loads never inherit it.
     func openSavedMaxGroup() {
-        guard let id = savedMaxID else { return }
+        guard !accountEnabled, let id = savedMaxID else { return }
         max.setDesiredChatID(id)
         max.load()
         syncAutoOpenTarget()
@@ -133,30 +431,184 @@ struct RelayMessage { let id: String; let chat: String; let sender: String; let 
         }
     }
     func handleWake() {
-        guard autoRecover, !userStopped, !recoveryBlocked else { return }
+        // The opt-in experiment is manual-only: no wake recovery at all.
+        guard !voiceIDRangeDiagnostic, !experimentalEnabled, !accountEnabled, autoRecover, !userStopped, !recoveryBlocked else { return }
         // Real MAX reload with backoff; do not just wait for ready forever.
         maxReady = false
         reloadMAXIfNeeded()
         if running {
-            stop("MAX перезагружается после выхода из сна.", manual: false)
+            stop(L10n.text("max_is_reloading_after_wake"), manual: false)
         }
-        scheduleRecovery(reason: "выход из сна")
+        scheduleRecovery(reason: L10n.text("system_woke_from_sleep"))
     }
+    /// Apply a panel decision from `accountPanelPolicy`. The change is visible
+    /// to SwiftUI immediately; the delegate closure reconciles the NSWindow
+    /// size. No navigation, reload, webview recreation or timer change happens.
+    private func applyAccountPanelAction(_ action: MaxPanelAutoHidePolicy.Action) {
+        let visible = (action == .show)
+        maxPanelVisible = visible
+        maxPanelVisibilityRequest?(visible)
+    }
+
+    /// Every UI/menu request to reveal the panel ends up here through
+    /// `AppDelegate.setMaxPanelVisible`. In the account experiment MAX is an
+    /// auth-only surface: once it authenticated, no "open MAX" affordance may
+    /// expose the messenger again until a confirmed `login-error`.
+    var canRevealMaxPanel: Bool {
+        guard accountEnabled else { return true }
+        return accountPanelPolicy.canReveal
+    }
+
+    var needsMAXLoginInMenu: Bool {
+        guard !maxReady, canRevealMaxPanel, !botMAXHasAuthenticated else { return false }
+        return maxAuthRejected || maxPageLoad == .finished
+    }
+
+    var maxConnectionState: ServiceConnection {
+        if maxReady { return .connected }
+        switch maxPageLoad {
+        case .requested, .loading, .committed, .recovering: return .connecting
+        case .failed, .recoveryExhausted: return .error
+        case .idle, .finished, .recoveryCancelled:
+            return maxAuthRejected || needsMAXLoginInMenu ? .authenticationRequired : .disconnected
+        }
+    }
+
+    var experimentalActivePairIndices: Set<Int> {
+        guard experimentalRunning, maxReady else { return [] }
+        return Set(experimentalStates.indices.filter {
+            !experimentalStates[$0].maxFailed && !experimentalStates[$0].tgFailed
+        })
+    }
+
+    /// Recorded from an explicit panel action. Returns false (without touching
+    /// visibility) when a reveal is attempted after authentication. The stable
+    /// Bot API path has no such policy and always accepts the action.
+    @discardableResult
+    func noteMaxPanelManualToggle(visible: Bool) -> Bool {
+        guard accountEnabled else { return true }
+        return accountPanelPolicy.onManualToggle(visible: visible)
+    }
+
+    func retryAccountMAXPage() {
+        guard accountEnabled, !terminating, !maxReady, maxPageLoad.canRetry else { return }
+        cancelPendingMAXProcessRetry()
+        reloadAccountMAXPage(.requested)
+    }
+
+    func cancelAccountMAXPageRecovery() {
+        guard maxProcessRetryTask != nil else { return }
+        cancelPendingMAXProcessRetry()
+        maxPageLoad = .recoveryCancelled
+        account.noteMAXPageRecovery(.maxPageRetryCancelled)
+    }
+
+    private func reloadAccountMAXPage(_ page: MaxPageLoad) {
+        maxPageLoad = page
+        max.setDesiredChatID(nil)
+        max.load()
+    }
+
+    private func cancelPendingMAXProcessRetry() {
+        maxProcessRetryTask?.cancel()
+        maxProcessRetryTask = nil
+    }
+
+    private func finishMAXProcessRecovery(_ event: AccountTwoRoutesJournal.Recovery) {
+        cancelPendingMAXProcessRetry()
+        if recoveringTerminatedMAX && maxPageLoad != .recoveryCancelled {
+            account.noteMAXPageRecovery(event)
+        }
+        recoveringTerminatedMAX = false
+        maxProcessRetryAttempts = 0
+    }
+
+    private func recoverTerminatedMAXProcess() {
+        guard !terminating, !voiceIDRangeDiagnostic, maxProcessRetryTask == nil, maxPageLoad != .recoveryExhausted,
+              maxPageLoad != .recoveryCancelled else { return }
+        maxReady = false
+        accountMAXSession = nil
+        account.stopForMAXDisconnect(reason: L10n.text("the_webkit_content_process_exited"),
+                                     webProcessTerminated: true)
+        guard !maxAuthRejected else {
+            maxPageLoad = .failed(.processTerminated)
+            return
+        }
+        account.noteMAXState(.disconnected)
+        recoveringTerminatedMAX = true
+
+        let cutoff = ContinuousClock.now - .seconds(300)
+        recentMAXProcessRetries.removeAll { $0 <= cutoff }
+        let delays = Self.maxProcessRetryDelays
+        guard maxProcessRetryAttempts < delays.count, recentMAXProcessRetries.count < 6 else {
+            maxPageLoad = .recoveryExhausted
+            account.noteMAXPageRecovery(.maxPageRetryExhausted)
+            return
+        }
+        let delay = delays[maxProcessRetryAttempts]
+        let attempt = maxProcessRetryAttempts + 1
+        maxPageLoad = .recovering(attempt: attempt, waiting: true)
+        account.noteMAXPageRecovery(.maxPageRetryScheduled)
+        let sleep = sleepBeforeMAXProcessRetry
+        maxProcessRetryTask = Task { @MainActor [weak self] in
+            do { try await sleep(delay) } catch { return }
+            guard !Task.isCancelled, let self else { return }
+            self.maxProcessRetryTask = nil
+            self.maxProcessRetryAttempts = attempt
+            self.recentMAXProcessRetries.append(ContinuousClock.now)
+            self.account.noteMAXPageRecovery(.maxPageRetryAttempt)
+            self.reloadAccountMAXPage(.recovering(attempt: attempt, waiting: false))
+        }
+    }
+
     func receive(_ data: [String: Any]) {
+        guard !terminating else { return }
         switch data["kind"] as? String {
         case "ready":
             let wasReady = maxReady
+            let session = data["accountSession"] as? Int
+            let replacedAccountConnection = accountEnabled && wasReady && session != accountMAXSession
+            if replacedAccountConnection {
+                account.stopForMAXDisconnect(reason: L10n.text("the_max_connection_changed_checking_groups"))
+            }
+            accountMAXSession = session
+            maxAuthRejected = false
+            if !accountEnabled {
+                botMAXHasAuthenticated = true
+                maxPageLoad = .idle
+            }
             maxReady = true
             readyCount += 1
             maxEvents += 1
             readySocketGen = jsSocket
-            if !wasReady { eventLog.record(.maxConnect) }
+            if !accountEnabled, !wasReady { eventLog.record(.maxConnect) }
             let raw = data["groups"] as? [[String: Any]] ?? []
-            apply(groups: raw)
-            status = raw.isEmpty
-                ? "MAX подключён, но список групп пуст. Откройте нужный чат в MAX справа и нажмите «Обновить группы»."
-                : "MAX подключён. Выберите группу-источник и оставьте её открытой справа."
-            if running {
+            if !accountEnabled, data["groups"] != nil { apply(groups: raw) }
+            status = accountEnabled ? L10n.text("max_connected_3") : (raw.isEmpty
+                ? L10n.text("max_connected_but_the_group_list_is")
+                : L10n.text("max_connected_select_the_source_group_and"))
+            if accountEnabled {
+                finishMAXProcessRecovery(.maxPageRecovered)
+                maxPageLoad = .idle
+                // `ready` is the real app authentication signal from relay.js, so
+                // this is the only trigger for auto-hiding the embedded panel.
+                account.noteMAXState(.connected)
+                // Account-only recovery: a user-started bridge that a transient
+                // MAX disconnect stopped is re-armed here, and only here.
+                // TG readiness is checked inside the bridge before any resume.
+                // No navigation, reload or panel reveal is performed by this.
+                account.noteMAXAuthenticated(newConnection: !wasReady || replacedAccountConnection)
+                if let action = accountPanelPolicy.onReady() {
+                    applyAccountPanelAction(action)
+                }
+            } else if experimentalRunning {
+                // Same re-arm rule, but for both validated chats of the
+                // experiment. No navigation: the session stays where it is.
+                Task { [weak self] in
+                    guard let self else { return }
+                    try? await self.max.configure(chats: self.experimentalPairs.map(\.maxID), enabled: true)
+                }
+            } else if running {
                 // Every `ready` marks a freshly authenticated MAX JS world (new
                 // socket or reloaded page), where the relay's `enabled`/`chat`
                 // state can have been reset. Re-arm on each one, not only on a
@@ -169,51 +621,84 @@ struct RelayMessage { let id: String; let chat: String; let sender: String; let 
                 }
             }
             autoStartIfNeeded()
-            if !running && autoRecover && !userStopped && !recoveryBlocked { scheduleRecovery(reason: "MAX готов") }
+            if !running && autoRecover && !userStopped && !recoveryBlocked { scheduleRecovery(reason: L10n.text("max_ready")) }
         case "groups":
+            guard !accountEnabled else { return }
             maxEvents += 1
             apply(groups: data["groups"] as? [[String: Any]] ?? [])
             if maxReady {
                 status = maxGroups.isEmpty
-                    ? "MAX подключён, но список групп пуст. Нажмите «Обновить группы»."
-                    : "MAX подключён. Групп: \(maxGroups.count). Выберите группу-источник и оставьте чат открытым."
+                    ? L10n.text("max_connected_but_the_group_list_is_2")
+                    : L10n.text("max_connected_groups_available_1_select_the", maxGroups.count)
             }
         case "login-error":
             let wasReady = maxReady
             maxReady = false
+            maxAuthRejected = true
+            botMAXHasAuthenticated = false
+            loadedBotMAXIDs = nil
             recoveryBlocked = true
             cancelRecovery()
-            if wasReady { eventLog.record(.maxDisconnect) }
-            eventLog.record(.recoveryBlocked, level: .warning)
-            status = "MAX не принял вход (\(data["code"] ?? "?" )). Перезагрузите MAX и войдите заново."
+            if !accountEnabled {
+                if wasReady { eventLog.record(.maxDisconnect) }
+                eventLog.record(.recoveryBlocked, level: .warning)
+            }
+            if accountEnabled {
+                finishMAXProcessRecovery(.maxPageRetryCancelled)
+                maxPageLoad = .idle
+                // Offer the panel again so the user can log in; re-arm auto-hide
+                // for the next authenticated session.
+                account.noteMAXState(.loginError)
+                if let action = accountPanelPolicy.onAuthenticationLost() {
+                    applyAccountPanelAction(action)
+                }
+                resetAccountMAX(reason: L10n.text("max_rejected_the_sign_in_start_the"),
+                                journalReason: .maxAuthLost)
+            }
+            status = accountEnabled ? L10n.text("sign_in_to_max_again")
+                : L10n.text("max_rejected_the_sign_in_1_reload", data["code"] ?? "?")
         case "debug":
             let stage = data["stage"] as? String ?? "?"
+            if accountEnabled {
+                if stage == "media", let code = data["code"] as? String, let mediaStage = RelayStage(rawValue: code) {
+                    account.noteMAXMediaStage(mediaStage)
+                }
+                return
+            }
+            if voiceIDRangeDiagnostic && stage != "media" { return }
             switch stage {
             case "start":
                 jsStart += 1
                 if let host = data["host"] as? String, !host.isEmpty { jsHost = host }
-                lastDebug = "JS старт: \(jsHost)"
+                lastDebug = L10n.text("javascript_started_1", jsHost)
             case "ws":
                 if let host = data["host"] as? String, !host.isEmpty { jsHost = host }
                 if let count = data["count"] as? Int { jsSocket = count }
                 lastDebug = "WebSocket: \(jsHost) (#\(jsSocket))"
             case "ws-skip":
                 if let host = data["host"] as? String, !host.isEmpty { jsHost = host }
-                lastDebug = "WebSocket пропущен: \(jsHost)"
+                lastDebug = L10n.text("websocket_skipped_1", jsHost)
             case "frame":
                 if let opcode = data["opcode"] as? Int, let cmd = data["cmd"] as? Int {
                     let entry = "\(opcode):\(cmd)"
                     if lastFrames.isEmpty { lastFrames = entry } else { lastFrames = (lastFrames + ", " + entry).suffix(160).description }
                 }
                 if let opcode = data["opcode"] as? Int, let cmd = data["cmd"] as? Int, cmd == 1, opcode == 19 || opcode == 23 { jsAuth += 1 }
-                lastDebug = "Кадр \(data["opcode"] ?? "?"):\(data["cmd"] ?? "?") \(data["type"] ?? "?") seq=\(data["seq"] ?? "?") len=\(data["len"] ?? 0) comp=\(data["comp"] ?? 0) err=\(data["error"] ?? false) groups=\(data["groups"] ?? 0)"
+                lastDebug = L10n.text("frame_1_2_3_seq_4_len", data["opcode"] ?? "?", data["cmd"] ?? "?", data["type"] ?? "?", data["seq"] ?? "?", data["len"] ?? 0, data["comp"] ?? 0, data["error"] ?? false, data["groups"] ?? 0)
             case "finish":
                 if let title = data["title"] as? String { jsTitle = title }
                 if let n = data["textLen"] as? Int { jsTextLen = n }
                 if let host = data["host"] as? String, !host.isEmpty { jsHost = host }
                 if let visibility = data["visibility"] as? String { jsVisibility = visibility }
                 if let n = data["ws"] as? Int { jsSocket = Swift.max(jsSocket, n) }
-                lastDebug = "Загрузка: title=\(jsTitle), text=\(jsTextLen), ws=\(jsSocket), visibility=\(jsVisibility)"
+                lastDebug = L10n.text("page_load_title_1_text_2_ws", jsTitle, jsTextLen, jsSocket, jsVisibility)
+            case "media":
+                // Only fixed stage codes cross this boundary. Never persist the
+                // raw debug dictionary: it can carry protocol metadata.
+                guard let code = data["code"] as? String,
+                      let stage = RelayStage(rawValue: code) else { return }
+                eventLog.record(.relayStage(stage), level: stage.isFailure ? .warning : .debug)
+                lastDebug = L10n.text("max_attachment_1", stage.title)
             default:
                 lastDebug = "\(stage): \(data)"
             }
@@ -221,20 +706,73 @@ struct RelayMessage { let id: String; let chat: String; let sender: String; let 
         case "disconnected":
             let wasReady = maxReady
             maxReady = false
-            if wasReady { eventLog.record(.maxDisconnect) }
+            if !accountEnabled, wasReady { eventLog.record(.maxDisconnect) }
+            if accountEnabled {
+                account.noteMAXState(.disconnected)
+                _ = accountPanelPolicy.onTransportDisconnect()
+                account.stopForMAXDisconnect(reason: L10n.text("max_disconnected_waiting_to_reconnect"))
+                return
+            }
+            if experimentalEnabled {
+                // No forced navigation and no recovery in the experiment.
+                // A disconnect only stops it visibly; restart is manual.
+                if experimentalRunning {
+                    Task { [weak self] in
+                        await self?.stopExperimental(reason: L10n.text("max_disconnected_experiment_stopped_start_it_manually"))
+                    }
+                }
+                return
+            }
             reloadMAXIfNeeded()
-            if autoRecover, !userStopped, !recoveryBlocked {
-                stop("MAX отключился. Восстановление будет выполнено автоматически.", manual: false)
-                scheduleRecovery(reason: "MAX отключился")
+            if !voiceIDRangeDiagnostic, autoRecover, !userStopped, !recoveryBlocked {
+                stop(L10n.text("max_disconnected_the_bridge_will_recover_automatically"), manual: false)
+                scheduleRecovery(reason: L10n.text("max_disconnected_3"))
             } else {
-                stop("MAX отключился. После восстановления соединения включите мост снова.", manual: false)
+                stop(L10n.text("max_disconnected_start_the_bridge_again_after"), manual: false)
             }
         case "nav":
-            let stage = data["stage"] as? String ?? "?"
-            let info = data["error"] as? String ?? (data["url"] as? String ?? "")
-            status = "MAX навигация: \(stage) \(info)"
-            print("MessagingBridge MAX nav: \(stage) \(info)")
+            guard !voiceIDRangeDiagnostic else { return }
+            let failure = (data["category"] as? String).flatMap(MaxNavigationFailure.init(rawValue:)) ?? .other
+            let page: MaxPageLoad
+            switch data["stage"] as? String {
+            case "requested": page = .requested
+            case "start": page = .loading
+            case "commit": page = .committed
+            case "finish": page = .finished
+            case "fail", "fail-provisional": page = .failed(failure)
+            default: return
+            }
+            if accountEnabled {
+                // A navigation already underway satisfies the pending reload.
+                // Keep the disconnect's intent and group invalidation in place.
+                if page == .loading || page == .requested { cancelPendingMAXProcessRetry() }
+                if case .failed = page { finishMAXProcessRecovery(.maxPageRetryFailed) }
+                if maxReady && (page == .committed || page == .finished) { return }
+                if case .recovering(_, waiting: false) = maxPageLoad,
+                   page == .requested || page == .loading || page == .committed { return }
+                maxPageLoad = page
+                if page == .loading && !recoveringTerminatedMAX {
+                    account.noteMAXState(.navigationReset)
+                    resetAccountMAX(reason: L10n.text("the_max_page_is_reloading_start_the"),
+                                    journalReason: .maxNavigationReset)
+                }
+                return
+            }
+            if !maxReady || (page != .committed && page != .finished) { maxPageLoad = page }
+            if page != .requested, page != .committed, let title = page.title { status = title }
         case "message":
+            // Account experiment routes by chatId BOTH ways. The stable
+            // single-route handling below is untouched.
+            if accountEnabled {
+                receiveAccountMAX(data)
+                return
+            }
+            // The experiment routes by chatId BOTH ways. Stable single-route
+            // handling below is untouched when the experiment is not running.
+            if experimentalRunning {
+                receiveExperimentalMessage(data)
+                return
+            }
             guard running, let chat = data["chat"] as? String, let id = data["id"] as? String else { return }
             let text = (data["text"] as? String) ?? ""
             let sender = (data["sender"] as? String) ?? "Участник MAX"
@@ -246,8 +784,8 @@ struct RelayMessage { let id: String; let chat: String; let sender: String; let 
             guard RelayPolicy.accept(chat: chat, allowed: maxID, text: text, hasMedia: !media.isEmpty),
                   seen.insert("max:\(id)").inserted else { return }
             let caption = RelayPolicy.render(author: sender, text: text)
-            guard caption.utf16.count <= 4000 else { recoveryBlocked = true; eventLog.record(.recoveryBlocked, level: .warning); stop("Слишком длинное сообщение MAX. Мост остановлен.", manual: false); return }
-            guard queue.count < 100, seen.count < 10000 else { recoveryBlocked = true; eventLog.record(.recoveryBlocked, level: .warning); stop("Очередь заполнена. Мост остановлен.", manual: false); return }
+            guard caption.utf16.count <= 4000 else { recoveryBlocked = true; eventLog.record(.recoveryBlocked, level: .warning); stop(L10n.text("a_max_message_was_too_long_the"), manual: false); return }
+            guard queue.count < 100, seen.count < 10000 else { recoveryBlocked = true; eventLog.record(.recoveryBlocked, level: .warning); stop(L10n.text("the_queue_is_full_the_bridge_stopped"), manual: false); return }
             queue.append(RelayMessage(id: id, chat: chat, sender: sender, text: text, media: media))
         default: break
         }
@@ -259,6 +797,7 @@ struct RelayMessage { let id: String; let chat: String; let sender: String; let 
         })
     }
     private func apply(groups: [Group]) {
+        loadedBotMAXIDs = (loadedBotMAXIDs ?? []).union(groups.map(\.id))
         guard !groups.isEmpty else { return }
         var merged = Dictionary(uniqueKeysWithValues: maxGroups.map { ($0.id, $0) })
         for group in groups { merged[group.id] = group }
@@ -268,94 +807,137 @@ struct RelayMessage { let id: String; let chat: String; let sender: String; let 
         }
         updateConnectionTitles()
     }
+    private func resetAccountMAX(reason: String,
+                                 journalReason: AccountTwoRoutesJournal.StopReason = .user) {
+        let initialNavigation = !maxReady && journalReason == .maxNavigationReset
+        maxReady = false
+        accountMAXSession = nil
+        account.invalidateMAXConnection(reason: reason)
+        account.stopByUser(reason: reason, journalReason: journalReason, preserveWaitingLaunch: initialNavigation)
+    }
+
     func refreshGroups() async {
+        if accountEnabled {
+            await account.refreshMAXGroups()
+            return
+        }
         guard maxReady, !running, !busy else { return }
         busy = true; defer { busy = false }
         do {
             let groups = try await max.refreshGroups()
             apply(groups: groups)
-            status = groups.isEmpty ? "MAX не вернул группы. Откройте список чатов в MAX справа и повторите." : "Список групп MAX обновлён."
+            status = groups.isEmpty ? L10n.text("max_has_yet_to_return_groups") : L10n.text("max_group_list_updated")
         } catch {
-            status = "Не удалось обновить список групп MAX. Проверьте, что вход выполнен, и повторите."
+            status = L10n.text("could_not_refresh_max_groups_check_your")
         }
     }
     func connectTelegram() async {
-        guard !running, !busy else { return }
-        busy = true; defer { busy = false }
+        guard !accountEnabled, canManageBotCredentials else { return }
+        let value = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        token = ""
+        await connectTelegram(token: value, remember: rememberBotToken)
+    }
+
+    private func connectTelegram(token value: String, remember: Bool) async {
+        busy = true
+        botConnecting = true
+        botConnectionIssue = .error
+        defer {
+            busy = false
+            botConnecting = false
+        }
         do {
-            let value = token.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard value.range(of: #"^[0-9]+:[A-Za-z0-9_-]+$"#, options: .regularExpression) != nil else { throw RelayError.configuration }
-            let api = Telegram(token: value)
+            guard value.range(of: #"^[0-9]+:[A-Za-z0-9_-]+$"#, options: .regularExpression) != nil else {
+                botConnectionIssue = .authenticationRequired
+                status = L10n.text("enter_a_valid_bot_token")
+                return
+            }
+            let api = makeTelegram(value)
             let me = try await api.call("getMe") as? [String: Any] ?? [:]
             let hook = try await api.call("getWebhookInfo") as? [String: Any] ?? [:]
             guard (hook["url"] as? String ?? "").isEmpty else {
-                status = "У бота уже настроен другой сервис. Создайте отдельного бота для моста."; return
+                status = L10n.text("the_bot_is_already_configured_for_another"); return
             }
             guard me["can_read_all_group_messages"] as? Bool == true else {
-                status = "В BotFather отключите Group Privacy для этого бота, затем удалите и заново добавьте его в группу Telegram."; return
+                status = L10n.text("turn_off_group_privacy_for_this_bot"); return
             }
-            try Secrets.save(value)
+            if remember, !savedBotToken.save(value) {
+                status = L10n.text("keychain_could_not_save_the_token_you")
+                return
+            }
+            if telegram?.token != value {
+                offset = 0
+                loadedBotTelegramIDs = nil
+            }
             telegram = api
-            token = ""
-            status = "Бот подключён. Добавьте его в группу Telegram и отправьте там /family, затем нажмите «Найти группу»."
+            botConnectionIssue = nil
+            botAPIReachable = true
+            status = L10n.text("bot_connected_add_it_to_the_telegram")
             eventLog.record(.telegramConnect)
-        Task { await refreshSavedGroupTitles() }
-        } catch let error as TelegramError {
-            status = "Не удалось подключить бота: \(error.description). Токен и ответ API в лог не пишутся."
+            Task { await refreshSavedGroupTitles() }
         } catch {
-            status = "Не удалось подключить бота: \(String(describing: error)). Проверьте токен и доступ к api.telegram.org."
+            if let error = error as? TelegramError, [401, 403].contains(error.code) {
+                botConnectionIssue = .authenticationRequired
+            }
+            // URLSession and API errors may carry a URL with the bot token.
+            status = L10n.text("could_not_connect_the_bot_check_the")
         }
     }
-    func restoreToken() {
-        let saved = Secrets.read()
-        token = saved
-        if saved.isEmpty {
-            status = "Токен не найден в локальном хранилище. Вставьте токен и нажмите «Подключить бота»."
-        }
-    }
+
     func deleteToken() {
-        guard !running, !busy else { return }
-        if telegram != nil { eventLog.record(.telegramDisconnect) }
-        Secrets.delete()
-        telegram = nil
+        guard !accountEnabled, canManageBotCredentials, savedBotToken.forget() else { return }
+        rememberBotToken = false
         token = ""
-        status = "Токен удалён из локального хранилища. Вставьте новый токен и нажмите «Подключить бота»."
+        status = L10n.text("saved_token_removed_the_current_connection_remains")
     }
+
+    func restoreTelegramOnLaunch() async {
+        guard !voiceIDRangeDiagnostic else { return }
+        await restoreAndConnect()
+    }
+
     func restoreAndConnect() async {
-        let saved = Secrets.read()
-        guard !saved.isEmpty, telegram == nil, !running, !busy else { return }
-        token = saved
-        await connectTelegram()
-        if telegram != nil { status = "Бот подключён автоматически из локального хранилища. \(status)"; await refreshSavedGroupTitles(); autoStartIfNeeded() }
+        guard !accountEnabled, telegram == nil, !running, !busy,
+              let saved = savedBotToken.restore() else { return }
+        rememberBotToken = true
+        await connectTelegram(token: saved, remember: false)
+        if telegram != nil {
+            await refreshSavedGroupTitles()
+            autoStartIfNeeded()
+        }
     }
+
     func discover() async {
         guard !running, !busy, let api = telegram else { return }
-        status = "Ищу группу. Сначала добавьте бота в группу Telegram и отправьте там /family."
+        status = L10n.text("looking_for_a_group_add_the_bot")
         busy = true; defer { busy = false }
         do {
             let updates = try await api.updates(offset: offset, timeout: 0)
-            var lastSeen = "нет обновлений"
+            botAPIReachable = true
+            if loadedBotTelegramIDs == nil { loadedBotTelegramIDs = [] }
             for update in updates {
                 if let id = update["update_id"] as? Int { offset = maxInt(offset, id + 1) }
                 guard let message = update["message"] as? [String: Any] else { continue }
                 let text = message["text"] as? String ?? ""
-                let chatType = (message["chat"] as? [String: Any])?["type"] as? String ?? "?"
-                lastSeen = "«\(text)» в \(chatType)"
                 guard text == "/family" || text.hasPrefix("/family@"),
                       let chat = message["chat"] as? [String: Any],
                       ["group", "supergroup"].contains(chat["type"] as? String ?? ""),
                       let id = chat["id"] as? NSNumber else { continue }
                 let group = Group(id: id.stringValue, title: chat["title"] as? String ?? id.stringValue)
+                loadedBotTelegramIDs?.insert(group.id)
                 if !tgGroups.contains(where: { $0.id == group.id }) { tgGroups.append(group) }
                 if tgID.isEmpty { tgID = group.id }
             }
             updateConnectionTitles()
             if tgGroups.isEmpty {
-                status = "Не вижу /family в группе. Проверено обновлений: \(updates.count). Последнее: \(lastSeen). Убедитесь, что бот добавлен в группу, privacy отключён, команда отправлена отдельным сообщением и токен не используется другим процессом."
+                status = L10n.text("no_family_command_found_in_a_group", updates.count)
             } else {
-                status = "Выберите две группы и включите мост. Старая переписка переноситься не будет."
+                status = L10n.text("select_two_groups_and_start_the_bridge")
             }
-        } catch { status = "Не удалось найти группу. Проверьте сеть и убедитесь, что бот не запущен в другом сервисе." }
+        } catch {
+            botAPIReachable = false
+            status = L10n.text("could_not_find_a_group_check_the")
+        }
     }
     private static func telegramName(_ from: [String: Any]) -> String {
         let first = from["first_name"] as? String ?? ""
@@ -373,7 +955,6 @@ struct RelayMessage { let id: String; let chat: String; let sender: String; let 
         return data
     }
     private func loadSettings() {
-        autoStart = defaults.bool(forKey: "messaging-bridge.auto-start")
         autoRelay = defaults.bool(forKey: "messaging-bridge.auto-relay")
         autoRecover = defaults.bool(forKey: "messaging-bridge.auto-recover")
         autoOpenChat = defaults.bool(forKey: "messaging-bridge.auto-open-chat")
@@ -385,40 +966,88 @@ struct RelayMessage { let id: String; let chat: String; let sender: String; let 
         // goes back to the root. No navigation is forced either way.
         syncAutoOpenTarget()
     }
-    func setAutoStart(
-        _ enabled: Bool,
-        launchAgentURL url: URL = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent("Library/LaunchAgents/local.messaging-bridge.plist"),
-        executablePath: String? = Bundle.main.executablePath
-    ) {
-        do {
-            if enabled {
-                guard let executablePath, !executablePath.isEmpty else {
-                    status = "Не удалось изменить автозапуск: путь к приложению пуст."
-                    return
-                }
-                try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-                let plist: [String: Any] = [
-                    "Label": "local.messaging-bridge",
-                    "ProgramArguments": [executablePath],
-                    "RunAtLoad": true,
-                    "KeepAlive": ["SuccessfulExit": false],
-                    "ThrottleInterval": 10
-                ]
-                try (plist as NSDictionary).write(to: url)
-            } else {
-                do {
-                    try FileManager.default.removeItem(at: url)
-                } catch CocoaError.fileNoSuchFile {
-                    // The agent is already absent.
-                }
-            }
-            defaults.set(enabled, forKey: "messaging-bridge.auto-start")
-            autoStart = enabled
-        } catch {
-            status = "Не удалось изменить автозапуск: \(error.localizedDescription)"
+    var loginItemStatusText: String {
+        switch loginItemStatus {
+        case .enabled: return L10n.text("macos_service_enabled")
+        case .requiresApproval: return L10n.text("macos_service_approval_required_in_system_settings")
+        case .notRegistered: return L10n.text("macos_service_disabled")
+        case .notFound: return L10n.text("macos_service_unavailable_for_this_app")
+        @unknown default: return L10n.text("macos_service_unknown_status")
         }
     }
+
+    var loginItemNeedsApproval: Bool { loginItemStatus == .requiresApproval }
+
+    func refreshLoginItemStatus() {
+        let currentStatus = loginItem?.status ?? .notFound
+        if loginItemStatus != currentStatus {
+            loginItemError = nil
+            loginItemStatus = currentStatus
+        }
+        hasLegacyLoginAgent = legacyLoginAgent.map { FileManager.default.fileExists(atPath: $0.path) } ?? false
+    }
+
+    func showLoginItemSettings() {
+        SMAppService.openSystemSettingsLoginItems()
+    }
+
+    func setAutoStart(_ enabled: Bool) {
+        loginItemError = nil
+        refreshLoginItemStatus()
+        guard let loginItem else {
+            loginItemError = L10n.text("launch_at_login_is_unavailable")
+            return
+        }
+        do {
+            if enabled {
+                if loginItemStatus != .enabled && loginItemStatus != .requiresApproval {
+                    try loginItem.register()
+                }
+            } else {
+                if loginItemStatus == .enabled || loginItemStatus == .requiresApproval {
+                    try loginItem.unregister()
+                }
+                // Remove only the previous version's plist and only on opt-out.
+                if hasLegacyLoginAgent, let legacyLoginAgent {
+                    do {
+                        try FileManager.default.removeItem(at: legacyLoginAgent)
+                    } catch CocoaError.fileNoSuchFile {}
+                }
+            }
+        } catch {
+            refreshLoginItemStatus()
+            if enabled && loginItemNeedsApproval { return }
+            loginItemError = Self.loginItemFailureMessage(error)
+            return
+        }
+        refreshLoginItemStatus()
+        if enabled && !autoStart && !loginItemNeedsApproval {
+            loginItemError = loginItemStatus == .notFound ? L10n.text("launch_at_login_is_unavailable")
+                : L10n.text("macos_could_not_enable_launch_at_login")
+        } else if !enabled && (autoStart || loginItemNeedsApproval) {
+            loginItemError = L10n.text("macos_could_not_disable_launch_at_login")
+        }
+    }
+
+    private static func loginItemFailureMessage(_ error: Error) -> String {
+        let error = error as NSError
+        let fallback = L10n.text("could_not_change_macos_launch_at_login")
+        // ServiceManagement supplies codes. Never display NSError descriptions or userInfo.
+        guard error.domain == "SMAppServiceErrorDomain" || error.domain == "kSMErrorDomainFramework" else {
+            return fallback
+        }
+        switch error.code {
+        case kSMErrorInvalidSignature: return L10n.text("macos_rejected_the_app_signature_for_launch")
+        case kSMErrorLaunchDeniedByUser, kSMErrorAuthorizationFailure:
+            return L10n.text("macos_refused_to_allow_launch_at_login")
+        case kSMErrorJobNotFound, kSMErrorToolNotValid, kSMErrorJobPlistNotFound, kSMErrorInvalidPlist:
+            return L10n.text("macos_could_not_find_a_valid_login")
+        case kSMErrorServiceUnavailable: return L10n.text("launch_at_login_is_unavailable")
+        case kSMErrorAlreadyRegistered: return L10n.text("the_login_item_service_is_already_registered")
+        default: return fallback
+        }
+    }
+
     func setAutoRelay(_ enabled: Bool) {
         autoRelay = enabled
         defaults.set(enabled, forKey: "messaging-bridge.auto-relay")
@@ -429,13 +1058,15 @@ struct RelayMessage { let id: String; let chat: String; let sender: String; let 
         defaults.set(enabled, forKey: "messaging-bridge.auto-recover")
         recoveryBlocked = false
         if !enabled { cancelRecovery() }
-        else if !running && !userStopped { scheduleRecovery(reason: "включено восстановление") }
+        else if !running && !userStopped { scheduleRecovery(reason: L10n.text("recovery_enabled")) }
     }
     func applyStartupSettings() {
         autoStartIfNeeded()
     }
     func autoStartIfNeeded() {
-        guard autoRelay, !didAutoStart, !running, !busy, canStart, !userStopped, !recoveryBlocked, recoveryTask == nil, !recovering else { return }
+        // No auto start in the experimental two-route mode, even if the old
+        // saved settings still have auto-relay enabled.
+        guard !voiceIDRangeDiagnostic, !experimentalEnabled, !accountEnabled, autoRelay, !didAutoStart, !running, !busy, canStart, !userStopped, !recoveryBlocked, recoveryTask == nil, !recovering else { return }
         didAutoStart = true
         Task { await start() }
     }
@@ -447,7 +1078,11 @@ struct RelayMessage { let id: String; let chat: String; let sender: String; let 
             let id = connections[index].tgID
             if connections[index].tgTitle != nil { continue }
             if let chat = try? await api.call("getChat", ["chat_id": id]) as? [String: Any],
+               telegram === api, connections.indices.contains(index), connections[index].tgID == id,
                let title = chat["title"] as? String, !title.isEmpty {
+                if let type = chat["type"] as? String, type == "group" || type == "supergroup" {
+                    loadedBotTelegramIDs = (loadedBotTelegramIDs ?? []).union([id])
+                }
                 connections[index].tgTitle = title
                 let maxTitle = connections[index].maxTitle ?? connections[index].maxID
                 connections[index].title = "\(maxTitle) ↔ \(title)"
@@ -462,7 +1097,10 @@ struct RelayMessage { let id: String; let chat: String; let sender: String; let 
         }
     }
     var canSaveConnection: Bool { maxGroups.contains(where: { $0.id == maxID }) && tgGroups.contains(where: { $0.id == tgID }) }
-    var canStart: Bool { telegram != nil && maxReady && maxGroups.contains(where: {$0.id == maxID}) && tgGroups.contains(where: {$0.id == tgID}) && !busy }
+    var canStart: Bool {
+        !accountEnabled && !didArmVoiceIDRange && telegram != nil && maxReady &&
+            maxGroups.contains(where: { $0.id == maxID }) && tgGroups.contains(where: { $0.id == tgID }) && !busy
+    }
     /// Single funnel for Telegram → MAX text send paths (including split parts).
     /// Keeping it here lets the real model path be exercised with an injected
     /// MaxWeb mock instead of bypassing `start()` in tests.
@@ -473,11 +1111,12 @@ struct RelayMessage { let id: String; let chat: String; let sender: String; let 
     /// silently doing nothing so a temporary MAX disconnect explains the wait.
     var startBlockedReason: String? {
         if running { return nil }
-        if busy { return "Мост уже запускается. Дождитесь завершения." }
-        if telegram == nil { return "Telegram-бот не подключён. Вставьте токен и нажмите «Подключить бота»." }
-        if !maxReady { return "MAX ещё не подключён. Войдите в MAX справа и дождитесь восстановления, затем нажмите «Запустить»." }
-        if !maxGroups.contains(where: { $0.id == maxID }) { return "Выберите группу-источник MAX." }
-        if !tgGroups.contains(where: { $0.id == tgID }) { return "Выберите группу Telegram." }
+        if busy { return L10n.text("the_bridge_is_already_starting_wait_for") }
+        if didArmVoiceIDRange { return L10n.text("diagnostics_have_already_run_in_this_app") }
+        if telegram == nil { return L10n.text("the_telegram_bot_is_disconnected_paste_the") }
+        if !maxReady { return L10n.text("max_is_disconnected_sign_in_to_max_2") }
+        if !maxGroups.contains(where: { $0.id == maxID }) { return L10n.text("select_the_max_source_group") }
+        if !tgGroups.contains(where: { $0.id == tgID }) { return L10n.text("select_the_telegram_group") }
         return nil
     }
     func saveConnection() {
@@ -545,15 +1184,18 @@ struct RelayMessage { let id: String; let chat: String; let sender: String; let 
             defaults.set(data, forKey: "messaging-bridge.connections")
         }
     }
-    private func loadConnections() {
+    static func savedConnectionsData(defaults: UserDefaults) -> Data? {
         let isTest = NSClassFromString("XCTest") != nil
         let legacyDefaults = isTest ? nil : UserDefaults(suiteName: "local.family-relay")
         let oldPlist = NSHomeDirectory() + "/Library/Preferences/local.family-relay.plist"
         let plistConnections = isTest ? nil : (NSDictionary(contentsOfFile: oldPlist)?["family-relay.connections"] as? Data)
-        let data = defaults.data(forKey: "messaging-bridge.connections")
+        return defaults.data(forKey: "messaging-bridge.connections")
             ?? (!isTest ? defaults.data(forKey: "family-relay.connections") : nil)
             ?? legacyDefaults?.data(forKey: "family-relay.connections")
             ?? plistConnections
+    }
+    private func loadConnections() {
+        let data = Self.savedConnectionsData(defaults: defaults)
         guard let data, let decoded = try? JSONDecoder().decode([BridgeConnection].self, from: data) else { return }
         if defaults.data(forKey: "messaging-bridge.connections") == nil {
             defaults.set(data, forKey: "messaging-bridge.connections")
@@ -573,7 +1215,14 @@ struct RelayMessage { let id: String; let chat: String; let sender: String; let 
         }
         updateConnectionTitles()
     }
+    func restartBotBridge() async {
+        guard canRestartBotBridge else { return }
+        stopByUser()
+        await start()
+    }
+
     func start(cancelRecovery: Bool = true) async {
+        guard !accountEnabled else { return }
         // A start initiated by the user (or by auto-start) clears the latch that
         // an earlier manual stop set. Recovery calls start(cancelRecovery:false)
         // and must keep respecting an explicit user stop.
@@ -584,21 +1233,28 @@ struct RelayMessage { let id: String; let chat: String; let sender: String; let 
         }
         guard !userStopped, !recoveryBlocked else { return }
         guard !running else { return }
-        guard !busy else { status = "Мост уже запускается. Дождитесь завершения."; return }
+        guard !busy else { status = L10n.text("the_bridge_is_already_starting_wait_for"); return }
         if let reason = startBlockedReason { status = reason; return }
         guard canStart, let api = telegram else { return }
+        botBridgeFailed = false
         let thisStartup = UUID()
         startupID = thisStartup
         busy = true
         defer {
-            if startupID == thisStartup { busy = false }
+            if startupID == thisStartup {
+                startupID = nil
+                busy = false
+            }
         }
+        var reachedBotAPI = false
         do {
             sessionRelayCount = 0
             lastSuccessfulRelayAt = nil
             // Drop pre-existing updates. The first run never exports old conversations.
             let latest = try await api.updates(offset: -1, timeout: 0)
             guard startupID == thisStartup, !userStopped, !recoveryBlocked else { return }
+            reachedBotAPI = true
+            botAPIReachable = true
             if let id = latest.last?["update_id"] as? Int { offset = id + 1 }
             // A manual stop dispatches an async disable of the MAX relay. Wait
             // for it before re-enabling, otherwise a slow disable can complete
@@ -607,12 +1263,25 @@ struct RelayMessage { let id: String; let chat: String; let sender: String; let 
             // Keep the reference: if a stop creates a newer disable task while
             // we are starting, that task stays tracked for the next start.
             if let pendingDisable = disableTask { await pendingDisable.value }
-            try await max.configure(chat: maxID, enabled: true)
             guard startupID == thisStartup, !userStopped, !recoveryBlocked else { return }
+            let target = maxID
+            let enabling = Task { try await max.configure(chat: target, enabled: true) }
+            enableTask = enabling
+            try await enabling.value
+            guard startupID == thisStartup, !userStopped, !recoveryBlocked else { return }
+            enableTask = nil
+            if voiceIDRangeDiagnostic {
+                didArmVoiceIDRange = true
+                try await max.armVoiceIDRange()
+                guard startupID == thisStartup, !userStopped, !recoveryBlocked else { return }
+            }
             queue.removeAll(); seen.removeAll(); runID = UUID(); sessionRelayCount = 0; lastSuccessfulRelayAt = nil
             let current = runID
             let started = Int(Date().timeIntervalSince1970)
-            running = true; status = "Мост работает. Оставьте выбранный чат MAX открытым справа; переносятся новые тексты, фото, видео, GIF и документы. Из Telegram также: голосовые как файлы, кружочки как обычное видео."
+            running = true
+            status = voiceIDRangeDiagnostic
+                ? L10n.text("diagnostics_are_enabled_send_one_voice_message")
+                : L10n.text("the_bridge_is_running_keep_the_selected")
             eventLog.record(.bridgeStart)
             poll = Task { [weak self] in
                 guard let self else { return }
@@ -620,6 +1289,7 @@ struct RelayMessage { let id: String; let chat: String; let sender: String; let 
                     while !Task.isCancelled && self.running && self.runID == current {
                         let updates = try await api.updates(offset: self.offset)
                         guard self.running && self.runID == current else { return }
+                        self.botAPIReachable = true
                         for update in updates {
                             guard self.running && self.runID == current else { return }
                             if let id = update["update_id"] as? Int { self.offset = maxInt(self.offset, id + 1) }
@@ -642,8 +1312,9 @@ struct RelayMessage { let id: String; let chat: String; let sender: String; let 
                             )
                             let rendered = renderedParts.first ?? ""
                             if let media {
+                                self.eventLog.record(.relayStage(.parsed), level: .debug)
                                 if let size = media.byteCount, !TelegramLimits.canDownload(byteCount: size) {
-                                    self.status = "Вложение Telegram больше 20 МБ не скачано (ограничение Bot API). Передайте его вручную."
+                                    self.status = L10n.text("a_telegram_attachment_exceeded_the_20_mb")
                                     if !content.isEmpty {
                                         for part in renderedParts { try await self.sendTextToMax(part) }
                                         self.count += 1; self.sessionRelayCount += 1; self.lastSuccessfulRelayAt = Date()
@@ -652,20 +1323,26 @@ struct RelayMessage { let id: String; let chat: String; let sender: String; let 
                                 }
                                 do {
                                     let data = try await api.downloadFile(fileID: media.fileID)
+                                    if self.voiceIDRangeDiagnostic && (!self.running || self.runID != current) { return }
+                                    self.eventLog.record(.relayStage(.downloaded), level: .debug)
+                                    self.eventLog.record(.relayStage(.sendStarted), level: .debug)
                                     try await self.max.sendMedia(
                                         chat: self.maxID,
                                         kind: media.maxKind,
                                         data: data,
                                         text: rendered,
                                         fileName: media.fileName,
-                                        mime: media.mimeType
+                                        mime: media.mimeType,
+                                        duration: media.duration
                                     )
+                                    self.eventLog.record(.relayStage(.sendSucceeded), level: .debug)
                                     for part in renderedParts.dropFirst() {
                                         try await self.sendTextToMax(part)
                                     }
                                 } catch {
+                                    self.eventLog.record(.relayStage(.failed), level: .warning)
                                     if TelegramLimits.isTooBigDownload(error) {
-                                        self.status = "Вложение Telegram больше 20 МБ не скачано (ограничение Bot API). Передайте его вручную."
+                                        self.status = L10n.text("a_telegram_attachment_exceeded_the_20_mb")
                                         if !content.isEmpty {
                                             for part in renderedParts { try await self.sendTextToMax(part) }
                                             self.count += 1; self.sessionRelayCount += 1; self.lastSuccessfulRelayAt = Date()
@@ -685,16 +1362,17 @@ struct RelayMessage { let id: String; let chat: String; let sender: String; let 
                     }
                 } catch {
                     if self.runID == current {
+                        self.botAPIReachable = false
                         let temporary = Model.isTemporaryError(error)
                         if temporary {
                             self.eventLog.record(.recoveryError(.temporary), level: .warning, category: .temporary)
-                            self.stop("Передача остановлена из-за временной ошибки связи. Проверьте последнее сообщение перед повторным запуском: оно могло быть доставлено.", manual: false)
-                            self.scheduleRecovery(reason: "временная ошибка связи")
+                            self.stop(L10n.text("transfer_stopped_after_a_temporary_connection_error"), manual: false)
+                            self.scheduleRecovery(reason: L10n.text("temporary_connection_error"))
                         } else {
                             self.recoveryBlocked = true
                             self.eventLog.record(.recoveryBlocked, level: .warning)
                             self.eventLog.record(.recoveryError(.permanent), level: .error, category: .permanent)
-                            self.stop("Передача остановлена из-за ошибки связи. Проверьте последнее сообщение перед повторным запуском: оно могло быть доставлено.", manual: false)
+                            self.stop(L10n.text("transfer_stopped_after_a_connection_error_check"), manual: false)
                         }
                     }
                 }
@@ -773,37 +1451,386 @@ struct RelayMessage { let id: String; let chat: String; let sender: String; let 
                         let temporary = Model.isTemporaryError(error)
                         if temporary {
                             self.eventLog.record(.recoveryError(.temporary), level: .warning, category: .temporary)
-                            self.stop("Передача остановлена из-за временной ошибки связи. Проверьте последнее сообщение перед повторным запуском: оно могло быть доставлено.", manual: false)
-                            self.scheduleRecovery(reason: "временная ошибка связи")
+                            self.stop(L10n.text("transfer_stopped_after_a_temporary_connection_error"), manual: false)
+                            self.scheduleRecovery(reason: L10n.text("temporary_connection_error"))
                         } else {
                             self.recoveryBlocked = true
                             self.eventLog.record(.recoveryBlocked, level: .warning)
                             self.eventLog.record(.recoveryError(.permanent), level: .error, category: .permanent)
-                            self.stop("Передача остановлена из-за ошибки связи. Проверьте последнее сообщение перед повторным запуском: оно могло быть доставлено.", manual: false)
+                            self.stop(L10n.text("transfer_stopped_after_a_connection_error_check"), manual: false)
                         }
                     }
                 }
             }
         } catch {
             guard startupID == thisStartup else { return }
+            if !reachedBotAPI { botAPIReachable = false }
             startupID = nil
             busy = false
             let temporary = Model.isTemporaryError(error)
             if temporary {
                 eventLog.record(.recoveryError(.temporary), level: .warning, category: .temporary)
-                stop("Не удалось запустить мост из-за временной ошибки связи. Повтор будет выполнен автоматически.", manual: false)
-                scheduleRecovery(reason: "временная ошибка запуска")
+                let reason = voiceIDRangeDiagnostic
+                    ? L10n.text("diagnostics_stopped_during_startup_due_to_a")
+                    : L10n.text("the_bridge_could_not_start_due_to")
+                stop(reason, manual: false)
+                scheduleRecovery(reason: L10n.text("temporary_startup_error"))
             } else {
                 recoveryBlocked = true
                 eventLog.record(.recoveryBlocked, level: .warning)
                 eventLog.record(.recoveryError(.permanent), level: .error, category: .permanent)
-                stop("Не удалось запустить мост. Проверьте вход в MAX и связь с Telegram.", manual: false)
+                stop(L10n.text("could_not_start_the_bridge_check_your"), manual: false)
             }
         }
     }
 
-    func stop(_ reason: String = "Мост выключен.", manual: Bool = true) {
+    // MARK: - Opt-in two-route text prototype
+
+    private func loadExperimentalPairs() {
+        guard let data = defaults.data(forKey: ExperimentalTwoRoutes.pairsKey),
+              let decoded = try? JSONDecoder().decode([ExperimentalPair].self, from: data) else { return }
+        experimentalPairs = decoded
+        for (index, pair) in decoded.prefix(2).enumerated() {
+            experimentalMaxIDs[index] = pair.maxID
+            experimentalTGIDs[index] = pair.tgID
+        }
+    }
+
+    private static func routeLabel(_ index: Int) -> String { index == 0 ? "A" : "B" }
+
+    /// Both pairs must come from explicit selection of discovered groups and
+    /// must be disjoint on each side. No name matching, no live-traffic IDs.
+    var experimentalCanSave: Bool {
+        guard experimentalMaxIDs.count == 2, experimentalTGIDs.count == 2 else { return false }
+        guard Set(experimentalMaxIDs).count == 2, Set(experimentalTGIDs).count == 2 else { return false }
+        return zip(experimentalMaxIDs, experimentalTGIDs).allSatisfy { maxID, tgID in
+            maxGroups.contains(where: { $0.id == maxID }) && tgGroups.contains(where: { $0.id == tgID })
+        }
+    }
+
+    var experimentalCanStart: Bool {
+        experimentalEnabled && ExperimentalPair.validate(experimentalPairs) && telegram != nil &&
+            maxReady && !busy && !experimentalRunning
+    }
+
+    var startExperimentalBlockedReason: String? {
+        if !experimentalEnabled { return L10n.text("the_experiment_is_disabled_start_the_app") }
+        if experimentalRunning { return nil }
+        if busy { return L10n.text("the_standard_bridge_is_starting") }
+        if !ExperimentalPair.validate(experimentalPairs) { return L10n.text("select_and_save_two_max_telegram_pairs") }
+        if telegram == nil { return L10n.text("the_telegram_bot_is_disconnected_enter_its") }
+        if !maxReady { return L10n.text("max_is_disconnected_sign_in_to_max") }
+        return nil
+    }
+
+    func saveExperimentalPairs() {
+        guard experimentalCanSave else { return }
+        let pairs = zip(experimentalMaxIDs, experimentalTGIDs).map { maxID, tgID in
+            ExperimentalPair(
+                maxID: maxID, tgID: tgID,
+                maxTitle: maxGroups.first(where: { $0.id == maxID })?.title,
+                tgTitle: tgGroups.first(where: { $0.id == tgID })?.title
+            )
+        }
+        guard ExperimentalPair.validate(pairs) else { return }
+        experimentalPairs = pairs
+        if let data = try? JSONEncoder().encode(pairs) {
+            defaults.set(data, forKey: ExperimentalTwoRoutes.pairsKey)
+        }
+        // Neither the ordinary saved connection nor any existing setting is
+        // written here. Credentials are never part of this record.
+        experimentalStatus = L10n.text("two_pairs_saved_start_the_experiment_manually")
+    }
+
+    func clearExperimentalPairs() {
+        guard !experimentalRunning else { return }
+        experimentalPairs = []
+        experimentalMaxIDs = ["", ""]
+        experimentalTGIDs = ["", ""]
+        defaults.removeObject(forKey: ExperimentalTwoRoutes.pairsKey)
+        experimentalStatus = L10n.text("experiment_pairs_removed")
+    }
+
+    /// Count an attachment that cannot be relayed with a visible reason. It is
+    /// never counted as a success and never silently dropped.
+    private func experimentalSkip(index: Int, direction: String, reason: String? = nil) {
+        experimentalSkipped[index] += 1
+        let label = Self.routeLabel(index)
+        let detail = reason ?? L10n.text("unsupported_media")
+        experimentalRouteStatus[index] = L10n.text("route_1_message_skipped_2_3", label, detail, direction)
+        experimentalStatus = L10n.text("experiment_skipped_1_text_forwarding_continues", detail)
+    }
+
+    /// MAX → Telegram half of the experiment. Messages from any other chat are
+    /// ignored. Supported media uses the same MAX→Telegram methods as the
+    /// single-route worker, targeted at this pair's Telegram chat.
+    private func receiveExperimentalMessage(_ data: [String: Any]) {
+        guard let chat = data["chat"] as? String, let id = data["id"] as? String,
+              let index = experimentalPairs.firstIndex(where: { $0.maxID == chat }) else { return }
+        let state = experimentalStates[index]
+        guard !state.maxFailed else { return }
+        let media = ((data["media"] as? [[String: Any]]) ?? []).compactMap { item -> RelayMedia? in
+            guard let kind = (item["kind"] as? String).flatMap(RelayMediaKind.init(rawValue:)),
+                  let url = item["url"] as? String, !url.isEmpty else { return nil }
+            return RelayMedia(kind: kind, url: url, name: item["name"] as? String, mime: item["mime"] as? String)
+        }
+        guard state.seenMAX.insert("max:\(id)").inserted else { return }
+        let text = (data["text"] as? String) ?? ""
+        let sender = (data["sender"] as? String) ?? "Участник MAX"
+        guard RelayPolicy.accept(chat: chat, allowed: experimentalPairs[index].maxID,
+                                 text: text, hasMedia: !media.isEmpty) else { return }
+        if media.isEmpty {
+            let parts = RelayPolicy.telegramParts(author: sender, text: text, limit: TelegramLimits.messageUnits)
+            state.maxToTg.append(contentsOf: parts.map { .maxText(sender: sender, text: $0) })
+        } else {
+            state.maxToTg.append(.maxMedia(sender: sender, text: text, media: media))
+        }
+    }
+
+    /// Telegram → MAX media uses the exact stable single-route path: Bot API
+    /// getFile/download, then `MaxWeb.sendMedia` with the already verified MAX
+    /// kinds. `voice` maps to a FILE named voice.ogg (the file upload waits for
+    /// opcode 136) and `videoNote` to the native circle with sound. No new
+    /// opcode, attach type or URL guessing is introduced here.
+    private func relayExperimentalTelegramMediaToMax(
+        api: Telegram, media: TelegramIncomingMedia, maxChat: String,
+        author: String, text: String
+    ) async throws {
+        if let size = media.byteCount, !TelegramLimits.canDownload(byteCount: size) {
+            throw ExperimentalRelayError.attachmentTooBig
+        }
+        let data: Data
+        do {
+            data = try await api.downloadFile(fileID: media.fileID)
+        } catch {
+            if TelegramLimits.isTooBigDownload(error) { throw ExperimentalRelayError.attachmentTooBig }
+            throw error
+        }
+        let parts = RelayPolicy.plainParts(author: author, text: text, limit: TelegramLimits.captionUnits)
+        do {
+            try await max.sendMedia(
+                chat: maxChat, kind: media.maxKind, data: data, text: parts.first ?? "",
+                fileName: media.fileName, mime: media.mimeType, duration: media.duration
+            )
+        } catch {
+            if TelegramLimits.isTooBigDownload(error) { throw ExperimentalRelayError.attachmentTooBig }
+            throw error
+        }
+        for part in parts.dropFirst() { try await max.send(chat: maxChat, text: part) }
+    }
+
+    /// MAX → Telegram media uses only the types the stable worker supports:
+    /// photo/video links, GIF animations (link or multipart upload) and files
+    /// as documents. A per-item failure falls back to the URL text exactly as
+    /// the single-route worker does; it is never reported as a media success.
+    private func relayExperimentalMaxMediaToTelegram(
+        api: Telegram, tgChat: String, sender: String, text: String, media: [RelayMedia]
+    ) async throws {
+        let parts = RelayPolicy.telegramParts(author: sender, text: text, limit: TelegramLimits.captionUnits)
+        var captionSent = false
+        for (index, item) in media.enumerated() {
+            let label = index == 0 ? (parts.first ?? "") : ""
+            do {
+                let kind = MediaInfo.telegramKind(for: item.kind, url: item.url,
+                                                  name: item.name, mime: item.mime)
+                switch kind {
+                case .photo, .video:
+                    try await api.sendMedia(chat: tgChat, kind: kind, url: item.url, caption: label)
+                case .animation:
+                    if item.kind == .file {
+                        let data = try await self.downloadData(from: item.url)
+                        guard TelegramLimits.canSend(kind: .animation, byteCount: data.count) else { throw RelayError.api }
+                        try await api.sendAnimation(
+                            chat: tgChat, data: data,
+                            fileName: item.name ?? "animation.gif",
+                            mimeType: item.mime ?? MediaInfo.mimeType(fileName: item.name ?? "animation.gif"),
+                            caption: label
+                        )
+                    } else {
+                        try await api.sendMedia(chat: tgChat, kind: .animation, url: item.url, caption: label)
+                    }
+                case .document:
+                    let data = try await self.downloadData(from: item.url)
+                    guard TelegramLimits.canSend(kind: .document, byteCount: data.count) else { throw RelayError.api }
+                    let name = item.name ?? "document"
+                    try await api.sendDocument(
+                        chat: tgChat, data: data, fileName: name,
+                        mimeType: item.mime ?? MediaInfo.mimeType(fileName: name), caption: label
+                    )
+                }
+                if index == 0 { captionSent = true }
+            } catch {
+                try await api.send(chat: tgChat, text: RelayPolicy.htmlEscape(item.url))
+            }
+        }
+        let extra = captionSent ? Array(parts.dropFirst()) : parts
+        for part in extra { try await api.send(chat: tgChat, text: part) }
+    }
+
+    /// Explicit manual start. One getUpdates poller, one MAX session, one
+    /// delivery task per route; no navigation, no auto start, no recovery.
+    func startExperimental() async {
+        guard !accountEnabled, !experimentalRunning else { return }
+        if let reason = startExperimentalBlockedReason { experimentalStatus = reason; return }
+        guard let api = telegram else { return }
+        busy = true
+        defer { busy = false }
+        let current = UUID()
+        do {
+            // Drop pre-existing updates; the experiment never exports history.
+            let latest = try await api.updates(offset: -1, timeout: 0)
+            experimentalOffset = (latest.last?["update_id"] as? Int ?? -1) + 1
+            if let pendingDisable = disableTask { await pendingDisable.value }
+            try await max.configure(chats: experimentalPairs.map(\.maxID), enabled: true)
+            experimentalStates = experimentalPairs.map { _ in TwoRouteState() }
+            experimentalSkipped = [0, 0]
+            experimentalSent = [0, 0]
+            experimentalRouteStatus = [L10n.text("route_a_waiting"), L10n.text("route_b_waiting")]
+            experimentalRunID = current
+            experimentalStarted = Int(Date().timeIntervalSince1970)
+            experimentalRunning = true
+            experimentalStatus = L10n.text("two_route_experiment_running_for_text_and")
+
+            // Exactly ONE Telegram poller. It routes by Telegram chatId and
+            // ignores every chat outside the two saved pairs.
+            experimentalPoll = Task { [weak self] in
+                guard let self else { return }
+                do {
+                    while !Task.isCancelled && self.experimentalRunning && self.experimentalRunID == current {
+                        let updates = try await api.updates(offset: self.experimentalOffset)
+                        guard self.experimentalRunning && self.experimentalRunID == current else { return }
+                        for update in updates {
+                            guard self.experimentalRunning && self.experimentalRunID == current else { return }
+                            if let uid = update["update_id"] as? Int {
+                                self.experimentalOffset = Swift.max(self.experimentalOffset, uid + 1)
+                            }
+                            guard let message = update["message"] as? [String: Any],
+                                  let chat = message["chat"] as? [String: Any],
+                                  let chatID = chat["id"] as? NSNumber,
+                                  (message["date"] as? Int ?? 0) >= self.experimentalStarted,
+                                  let uid = update["update_id"] as? Int,
+                                  let index = self.experimentalPairs.firstIndex(where: { $0.tgID == chatID.stringValue })
+                            else { continue }
+                            let state = self.experimentalStates[index]
+                            guard !state.tgFailed, state.seenTG.insert("tg:\(uid)").inserted else { continue }
+                            let content = (message["text"] as? String ?? message["caption"] as? String ?? "")
+                            let sender = message["from"] as? [String: Any] ?? [:]
+                            let incoming = TelegramIncomingMedia.parse(message)
+                            guard RelayPolicy.accept(
+                                chat: chatID.stringValue, allowed: self.experimentalPairs[index].tgID,
+                                text: content, bot: sender["is_bot"] as? Bool ?? false,
+                                hasMedia: incoming != nil
+                            ) else { continue }
+                            let author = Self.telegramName(sender)
+                            if let incoming {
+                                state.tgToMax.append(.tgMedia(media: incoming, author: author, text: content))
+                            } else {
+                                let parts = RelayPolicy.plainParts(
+                                    author: author, text: content, limit: TelegramLimits.messageUnits
+                                )
+                                state.tgToMax.append(contentsOf: parts.map { .tgText($0) })
+                            }
+                        }
+                        try? await Task.sleep(for: .milliseconds(100))
+                    }
+                } catch {
+                    if self.experimentalRunID == current {
+                        await self.stopExperimental(reason: L10n.text("experiment_stopped_after_a_telegram_polling_error"))
+                    }
+                }
+            }
+
+            // Independent delivery per route: each has its own queues, dedupe
+            // sets and failure flags. A failed route never stops the other.
+            for index in experimentalPairs.indices {
+                let pair = experimentalPairs[index]
+                let state = experimentalStates[index]
+                state.tasks.append(Task { [weak self] in
+                    guard let self else { return }
+                    while !Task.isCancelled && self.experimentalRunning && self.experimentalRunID == current {
+                        var worked = false
+                        if !state.tgFailed, !state.tgToMax.isEmpty {
+                            worked = true
+                            let work = state.tgToMax.removeFirst()
+                            do {
+                                switch work {
+                                case .tgText(let text):
+                                    try await self.max.send(chat: pair.maxID, text: text)
+                                case .tgMedia(let media, let author, let text):
+                                    try await self.relayExperimentalTelegramMediaToMax(
+                                        api: api, media: media, maxChat: pair.maxID,
+                                        author: author, text: text
+                                    )
+                                default: break // the other direction never enters this queue
+                                }
+                                state.sent += 1
+                                self.experimentalSent[index] += 1
+                            } catch ExperimentalRelayError.attachmentTooBig {
+                                // Explicit skip, not a false success and not a
+                                // route failure: the next item still flows.
+                                self.experimentalSkip(index: index, direction: "Telegram → MAX",
+                                                      reason: L10n.text("attachment_exceeds_the_20_mb_bot_api"))
+                            } catch {
+                                state.tgFailed = true
+                                state.tgToMax.removeAll()
+                                self.experimentalRouteStatus[index] = L10n.text("route_1_could_not_send_to_max", Self.routeLabel(index))
+                            }
+                        }
+                        if !state.maxFailed, !state.maxToTg.isEmpty {
+                            worked = true
+                            let work = state.maxToTg.removeFirst()
+                            do {
+                                switch work {
+                                case .maxText(_, let text):
+                                    try await api.send(chat: pair.tgID, text: text)
+                                case .maxMedia(let sender, let text, let media):
+                                    try await self.relayExperimentalMaxMediaToTelegram(
+                                        api: api, tgChat: pair.tgID, sender: sender,
+                                        text: text, media: media
+                                    )
+                                default: break // the other direction never enters this queue
+                                }
+                                state.sent += 1
+                                self.experimentalSent[index] += 1
+                            } catch {
+                                state.maxFailed = true
+                                state.maxToTg.removeAll()
+                                self.experimentalRouteStatus[index] = L10n.text("route_1_could_not_send_to_telegram_2", Self.routeLabel(index))
+                            }
+                        }
+                        if !worked { try? await Task.sleep(for: .milliseconds(100)) }
+                    }
+                })
+            }
+        } catch {
+            experimentalStatus = L10n.text("could_not_start_the_experiment_check_your")
+            try? await max.configure(chats: [], enabled: false)
+        }
+    }
+
+    func stopExperimental(reason: String = L10n.text("experiment_stopped_start_it_manually")) async {
+        experimentalRunning = false
+        experimentalRunID = UUID()
+        experimentalPoll?.cancel()
+        experimentalPoll = nil
+        for state in experimentalStates {
+            for task in state.tasks { task.cancel() }
+        }
+        experimentalStates = []
+        experimentalStatus = reason
+        disableTask = Task { [weak self] in
+            guard let self else { return }
+            try? await self.max.configure(chats: [], enabled: false)
+        }
+    }
+
+    func stopExperimentalByUser() {
+        Task { await stopExperimental() }
+    }
+
+    func stop(_ reason: String = L10n.text("bridge_turned_off"), manual: Bool = true) {
         running = false; busy = false; startupID = nil; runID = UUID(); poll?.cancel(); deliver?.cancel()
+        botBridgeFailed = !manual
         if manual {
             userStopped = true
             cancelRecovery()
@@ -813,12 +1840,17 @@ struct RelayMessage { let id: String; let chat: String; let sender: String; let 
         }
         // Internal stops preserve recovery attempt/backoff and do not cancel an active recovery owner.
         queue.removeAll(); status = reason
+        let enabling = enableTask
+        enableTask = nil
+        let previousDisable = disableTask
+        let target = maxID
         disableTask = Task { [weak self] in
-            guard let self else { return }
-            try? await self.max.configure(chat: self.maxID, enabled: false)
+            await previousDisable?.value
+            _ = try? await enabling?.value
+            try? await self?.max.configure(chat: target, enabled: false)
         }
     }
-    func stopByUser(_ reason: String = "Мост выключен.") {
+    func stopByUser(_ reason: String = L10n.text("bridge_turned_off")) {
         stop(reason, manual: true)
     }
     func cancelRecovery() {
@@ -829,7 +1861,7 @@ struct RelayMessage { let id: String; let chat: String; let sender: String; let 
         scheduleAutoRecovery(reason: reason)
     }
     func scheduleAutoRecovery(reason: String = "") {
-        guard autoRecover, !userStopped, !recoveryBlocked, !running else { return }
+        guard !voiceIDRangeDiagnostic, !experimentalEnabled, !accountEnabled, autoRecover, !userStopped, !recoveryBlocked, !running else { return }
         guard recoveryTask == nil else { return }
         recovering = true
         let generation = recoveryGeneration
@@ -849,7 +1881,7 @@ struct RelayMessage { let id: String; let chat: String; let sender: String; let 
                     await MainActor.run {
                         self.recovering = true
                         self.recoveryAttempt = attempt
-                        self.status = "Восстановление моста: попытка \(attempt + 1), ожидание \(Int(delay)) с. \(reason)".trimmingCharacters(in: .whitespaces)
+                        self.status = L10n.text("bridge_recovery_attempt_1_waiting_2_s", attempt + 1, Int(delay), reason).trimmingCharacters(in: .whitespaces)
                     }
                     do {
                         try await Task.sleep(for: .seconds(delay))
@@ -905,13 +1937,18 @@ struct RelayMessage { let id: String; let chat: String; let sender: String; let 
         await restoreAndConnect()
     }
     func autoRecoverIfNeeded() {
-        if !running && autoRecover && !userStopped && !recoveryBlocked { scheduleRecovery(reason: "готово к восстановлению") }
+        if !running && autoRecover && !userStopped && !recoveryBlocked { scheduleRecovery(reason: L10n.text("ready_for_recovery")) }
     }
     func prepareForTermination() {
         terminating = true
+        if accountEnabled {
+            finishMAXProcessRecovery(.maxPageRetryCancelled)
+            account.shutdown()
+            return
+        }
         userStopped = true
         cancelRecovery()
-        stop("Приложение завершено.", manual: true)
+        stop(L10n.text("app_has_exited"), manual: true)
     }
     static func recoveryBackoffDelay(forAttempt attempt: Int) -> TimeInterval { RecoveryBackoff.delay(forAttempt: attempt) }
     static func isTemporaryError(_ error: Error) -> Bool {
@@ -926,28 +1963,48 @@ struct RelayMessage { let id: String; let chat: String; let sender: String; let 
         return false
     }
     func copyDiagnostics() {
-        let text = """
-        Статус: \(status)
-        Telegram-бот: \(telegram == nil ? "не подключён" : "подключён")
-        MAX: \(maxReady ? "подключён" : "нет"), событий: \(maxEvents), ready: \(readyCount), групп: \(maxGroups.count)
-        Выбрано: MAX \(maxGroups.first(where: { $0.id == maxID })?.title ?? "—"), TG \(tgGroups.first(where: { $0.id == tgID })?.title ?? "—")
-        JS: старт \(jsStart), сокет \(jsSocket), авторизация \(jsAuth)
-        Хост сокета: \(jsHost.isEmpty ? "—" : jsHost)
-        Страница: \(jsTitle.isEmpty ? "—" : jsTitle), текст \(jsTextLen), видимость \(jsVisibility.isEmpty ? "—" : jsVisibility)
-        Кадры: \(lastFrames.isEmpty ? "—" : lastFrames)
-        Отладка: \(lastDebug.isEmpty ? "—" : lastDebug)
-        Перенесено: \(count)
-        Восстановление: \(autoRecover ? "включено" : "выключено"), \(recovering ? "активно (попытка \(recoveryAttempt))" : "нет")
-        """
+        let text = L10n.text(
+            "status_1_telegram_bot_2_max_3",
+            status,
+            botConnectionState.title,
+            maxConnectionState.title,
+            maxEvents,
+            readyCount,
+            maxGroups.count,
+            maxGroups.first(where: { $0.id == maxID })?.title ?? "—",
+            tgGroups.first(where: { $0.id == tgID })?.title ?? "—",
+            jsStart,
+            jsSocket,
+            jsAuth,
+            jsHost.isEmpty ? "—" : jsHost,
+            jsTitle.isEmpty ? "—" : jsTitle,
+            jsTextLen,
+            jsVisibility.isEmpty ? "—" : jsVisibility,
+            lastFrames.isEmpty ? "—" : lastFrames,
+            lastDebug.isEmpty ? "—" : lastDebug,
+            count,
+            autoRecover ? L10n.text("on") : L10n.text("off"),
+            recovering ? L10n.text("active_attempt_1", recoveryAttempt) : L10n.text("none")
+        )
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(text, forType: .string)
     }
 
+    func copyAccountJournal() {
+        let text = account.journal.sanitizedText()
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
+    }
+
+    /// Fixed owned export path only; no arbitrary destination and no delete.
+    @discardableResult
+    func exportAccountJournal() -> URL? { account.journal.export() }
+
     func clearEventLog() { eventLog.clear() }
     func copyEventLog() {
         let text = eventLog.entries.map { entry in
-            let stamp = entry.timestamp.formatted(date: .numeric, time: .standard)
-            return "\(stamp) [\(entry.level.rawValue)] \(entry.event.displayText)"
+            let stamp = L10n.date(entry.timestamp)
+            return "\(stamp) [\(entry.level.title)] \(entry.event.displayText)"
         }.joined(separator: "\n")
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(text, forType: .string)

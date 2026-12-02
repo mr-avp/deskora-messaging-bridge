@@ -1,47 +1,54 @@
 import Foundation
 
+/// The settings window tabs. The two transports (Telegram account and Telegram
+/// bot) share a single "Bridge" tab whose content follows the persisted mode
+/// selected in Settings; the inactive mode never gets its own tab.
 enum AppSection: String, CaseIterable, Identifiable, Codable {
-    case bridge = "bridge"
-    case settings = "settings"
-    case information = "information"
+    case bridge
+    case settings, journal, help
 
     var id: String { rawValue }
 
     var title: String {
         switch self {
-        case .bridge: return "Мост"
-        case .settings: return "Настройки"
-        case .information: return "Информация"
+        case .bridge: return L10n.text("bridge")
+        case .settings: return L10n.text("settings")
+        case .journal: return L10n.text("journal")
+        case .help: return L10n.text("help")
         }
     }
 }
 
-enum SettingsPane: String, CaseIterable, Identifiable {
+enum SettingsPane: String, Identifiable {
     case connections = "connections"
     case automation = "automation"
     case telegram = "telegram"
+    case experimental = "experimental"
+    case status = "status"
+
+    static let allCases: [SettingsPane] = [.status, .connections, .telegram, .automation, .experimental]
 
     var id: String { rawValue }
     var title: String {
         switch self {
-        case .connections: return "Подключения"
-        case .automation: return "Автоматизация"
-        case .telegram: return "Telegram-бот"
+        case .connections: return L10n.text("connections")
+        case .automation: return L10n.text("automation")
+        case .telegram: return L10n.text("telegram_bot")
+        case .experimental: return L10n.text("experiment_2_routes")
+        case .status: return L10n.text("bridge_controls")
         }
     }
-}
 
-enum InformationPane: String, CaseIterable, Identifiable {
-    case about = "about"
-    case journal = "journal"
-    case developer = "developer"
-
-    var id: String { rawValue }
-    var title: String {
+    /// Compact label for the fixed 400pt menu pane. The segmented control used
+    /// to overflow the pane whenever the long experimental title was present;
+    /// the full title stays in each pane's heading and in accessibility labels.
+    var tabTitle: String {
         switch self {
-        case .about: return "О программе"
-        case .journal: return "Журнал"
-        case .developer: return "Для разработчика"
+        case .connections: return L10n.text("conn")
+        case .automation: return L10n.text("auto")
+        case .telegram: return L10n.text("bot")
+        case .experimental: return L10n.text("exp")
+        case .status: return L10n.text("bridge")
         }
     }
 }
