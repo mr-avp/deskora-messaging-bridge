@@ -9,19 +9,18 @@ const source = fs.readFileSync(__dirname + '/../Sources/MessagingBridge/MaxWeb.s
   .split('"""#')[0];
 const resource = fs.readFileSync(__dirname + '/../Sources/MessagingBridge/Resources/relay.js', 'utf8');
 
-const swiftPost = 'const post = x => { try { window.webkit.messageHandlers.relay.postMessage(x); } catch (_) {} };';
-const resourcePost = `const emitToHost = x => {
+const hostAdapter = `const emitToHost = x => {
         if (window.chrome && window.chrome.webview && window.chrome.webview.postMessage) {
           window.chrome.webview.postMessage(x);
         } else if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.relay) {
-          window.webkit.messageHandlers.relay.postMessage(x);
+          window.webkit.messageHandlers.relay.postMessage(documentGeneration === null ? x : {...x, documentGeneration});
         }
       };
       const post = x => { try { emitToHost(x); } catch (_) {} };`;
 
-assert.ok(source.includes(swiftPost), 'Expected the Swift WebKit adapter');
-assert.ok(resource.includes(resourcePost), 'Expected both host adapters');
-assert.equal(resource.replace(resourcePost, swiftPost).trim(), source.trim(), 'Relay logic must match outside the host adapter');
+assert.ok(source.includes(hostAdapter), 'Expected both host adapters in the Swift copy');
+assert.ok(resource.includes(hostAdapter), 'Expected both host adapters in the resource copy');
+assert.equal(resource.trim(), source.trim(), 'Relay logic must match in both copies');
 
 const received = [];
 const relayReceived = () => received.filter(x => x.kind !== 'debug');
@@ -51,6 +50,7 @@ class FakeBlob {
 const sandbox = {
   location: {hostname: 'web.max.ru'},
   URL,
+  AbortController,
   TextDecoder,
   TextEncoder,
   atob: s => Buffer.from(s, 'base64').toString('binary'),
@@ -58,7 +58,7 @@ const sandbox = {
   FormData: FakeFormData,
   fetch: async (url, options) => {
     uploads.push({url, options});
-    if (options && options.headers) return {status: 200, text: async () => '{"thumbhash":"AA=="}'};
+    if (options && options.headers) return {status: 200, headers: {get: () => null}, text: async () => '{"thumbhash":"AA=="}'};
     return {status: 200, text: async () => '{"photos":{"1":{"token":"PHOTO_TOKEN"}}}'};
   },
   window: {
@@ -185,8 +185,9 @@ const emojiCases = [
   assert.match(audioDebug.at(-1).error, /AUDIO attach not relayed/);
   assert.equal(relayReceived().length, messagesBefore, 'unsupported AUDIO attach must not be forwarded');
 
-  const uploadMedia = async (kind, fileName, mime) => {
-    const promise = relay.sendMedia('-100', kind, Buffer.from('bytes').toString('base64'), 'подпись', fileName, mime);
+  const uploadMedia = async (kind, fileName, mime, bytes = Buffer.from('bytes')) => {
+    const priorSends = sentOf(64).length;
+    const promise = relay.sendMedia('-100', kind, bytes.toString('base64'), 'подпись', fileName, mime);
     const opcode = kind === 'photo' ? 80 : kind === 'video' ? 82 : 87;
     const request = sentOf(opcode).at(-1);
     assert.ok(request, `${kind} upload URL request was not sent`);
@@ -194,8 +195,13 @@ const emojiCases = [
     else if (opcode === 82) emit(1, request.seq, 82, {info: [{url: 'https://upload.example/video', videoId: 42, token: 'VIDEO_TOKEN'}]});
     else emit(1, request.seq, 87, {info: [{url: 'https://upload.example/file', fileId: 77, token: 'FILE_TOKEN'}]});
     await tick();
+    if (opcode === 87) {
+      assert.equal(sentOf(64).length, priorSends, 'FILE waits for MAX processing after POST');
+      emit(0, 0, 136, {fileId: 77});
+      await tick();
+    }
     const send = sentOf(64).at(-1);
-    assert.ok(send, `${kind} send frame was not produced`);
+    assert.equal(sentOf(64).length, priorSends + 1, `${kind} send frame was not produced`);
     emit(1, send.seq, 64, {message: {id: 500 + opcode}});
     await promise;
     return {send, upload: uploads.at(-1)};
@@ -213,6 +219,26 @@ const emojiCases = [
   const pdfUpload = await uploadMedia('file', 'report.pdf', '');
   assert.equal(pdfUpload.upload.options.headers['Content-Type'], 'application/pdf');
 
+  // Telegram voice reaches the relay as FILE with the original Ogg bytes.
+  const fileRegistrations = sentOf(87).length;
+  const mediaRegistrations = sentOf(82).length;
+  const messagesSent = sentOf(64).length;
+  const oggBytes = Buffer.from([0x4f, 0x67, 0x67, 0x53, 0x00, 0x02]);
+  const voiceUpload = await uploadMedia('file', 'voice.ogg', 'audio/ogg', oggBytes);
+  assert.equal(sentOf(87).length, fileRegistrations + 1);
+  assert.equal(sentOf(82).length, mediaRegistrations, 'voice FILE must skip AUDIO registration');
+  assert.equal(sentOf(64).length, messagesSent + 1);
+  assert.equal(voiceUpload.upload.options.headers['Content-Type'], 'audio/ogg');
+  assert.equal(voiceUpload.upload.options.headers['Content-Disposition'], 'attachment; filename=voice.ogg');
+  assert.deepEqual(Array.from(voiceUpload.upload.options.body), Array.from(oggBytes));
+  const voiceAttach = voiceUpload.send.payload.message.attaches[0];
+  assert.deepEqual({...voiceAttach}, {_type: 'FILE', fileId: 77}, 'fresh FILE references only the processed ID');
+
+  // An ordinary audio document keeps its own filename and MIME on the FILE path.
+  const audioDocUpload = await uploadMedia('file', 'song.ogg', 'audio/ogg');
+  assert.equal(audioDocUpload.upload.options.headers['Content-Type'], 'audio/ogg');
+  assert.equal(audioDocUpload.send.payload.message.attaches[0]._type, 'FILE');
+
   const explicitUpload = await uploadMedia('file', 'mystery.bin', 'image/gif');
   assert.equal(explicitUpload.upload.options.headers['Content-Type'], 'image/gif');
 
@@ -221,7 +247,7 @@ const emojiCases = [
   assert.equal(photoForm.fields[0].value.type, 'image/jpeg');
   assert.equal(photoUpload.send.payload.message.attaches[0]._type, 'PHOTO');
 
-  console.log(`Emoji, smiley and GIF relay tests passed: ${emojiCases.length} Unicode cases, GIF as FILE/VIDEO, MIME hints and upload Content-Type.`);
+  console.log(`Emoji and media relay tests passed: ${emojiCases.length} Unicode cases, GIF as FILE/VIDEO, voice as Ogg FILE, MIME hints and upload Content-Type.`);
   ws.close();
   assert.equal(relay.enabled, false);
   assert.equal(relayReceived().at(-1).kind, 'disconnected');

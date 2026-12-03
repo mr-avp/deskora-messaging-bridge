@@ -7,9 +7,10 @@ import XCTest
 @MainActor
 private final class MockMaxWeb: MaxWeb {
     private(set) var sentTexts: [String] = []
-    private(set) var sentMedia: [(chat: String, kind: MaxMediaKind, text: String, fileName: String, mime: String, data: Data)] = []
+    private(set) var sentMedia: [(chat: String, kind: MaxMediaKind, text: String, fileName: String, mime: String, duration: Int?, data: Data)] = []
     private(set) var configureCalls: [(chat: String, enabled: Bool)] = []
     private(set) var loadCount = 0
+    private(set) var voiceIDRangeArms = 0
     var enableDelayMilliseconds: Int = 0
     var disableDelayMilliseconds: Int = 0
     var onSendText: ((String) -> Void)?
@@ -25,10 +26,11 @@ private final class MockMaxWeb: MaxWeb {
         sentTexts.append(text)
         onSendText?(text)
     }
-    override func sendMedia(chat: String, kind: MaxMediaKind, data: Data, text: String, fileName: String, mime: String = "") async throws {
-        sentMedia.append((chat, kind, text, fileName, mime, data))
+    override func sendMedia(chat: String, kind: MaxMediaKind, data: Data, text: String, fileName: String, mime: String = "", duration: Int? = nil) async throws {
+        sentMedia.append((chat, kind, text, fileName, mime, duration, data))
         onSendText?(text)
     }
+    override func armVoiceIDRange() async throws { voiceIDRangeArms += 1 }
     override func refreshGroups() async throws -> [Group] { [] }
 }
 
@@ -151,7 +153,7 @@ final class BridgeRegressionTests: XCTestCase {
         super.tearDown()
     }
 
-    private func makeModel(max: MockMaxWeb) -> Model {
+    private func makeModel(max: MockMaxWeb, voiceIDRangeDiagnostic: Bool = false) -> Model {
         let suite = "BridgeRegression." + UUID().uuidString
         suites.append(suite)
         let defaults = UserDefaults(suiteName: suite)!
@@ -159,7 +161,11 @@ final class BridgeRegressionTests: XCTestCase {
             .appendingPathComponent("BridgeRegression-\(UUID().uuidString)", isDirectory: true)
         tempDirs.append(dir)
         let eventLog = EventLog(fileURL: dir.appendingPathComponent("events.jsonl"))
-        let model = Model(defaults: defaults, eventLog: eventLog, max: max)
+        if voiceIDRangeDiagnostic {
+            defaults.set(true, forKey: "messaging-bridge.auto-relay")
+            defaults.set(true, forKey: "messaging-bridge.auto-recover")
+        }
+        let model = Model(defaults: defaults, eventLog: eventLog, max: max, voiceIDRangeDiagnostic: voiceIDRangeDiagnostic, accountEnabled: false)
         model.receive(["kind": "ready", "groups": [["id": "MAX-1", "title": "Family MAX"]]])
         model.maxID = "MAX-1"
         model.tgGroups = [Group(id: "-100", title: "Family TG")]
@@ -181,6 +187,57 @@ final class BridgeRegressionTests: XCTestCase {
                 return
             }
             try? await Task.sleep(for: .milliseconds(10))
+        }
+    }
+
+    func testVoiceIDRangeRequiresManualStartAndArmsOnlyOnce() async {
+        let max = MockMaxWeb()
+        let model = makeModel(max: max, voiceIDRangeDiagnostic: true)
+        XCTAssertTrue(model.autoRelay)
+        XCTAssertTrue(model.autoRecover)
+        model.applyStartupSettings()
+        model.receive(["kind": "ready"])
+        model.handleWake()
+        model.scheduleRecovery()
+        await Task.yield()
+
+        XCTAssertFalse(model.running)
+        XCTAssertFalse(model.recovering)
+        XCTAssertEqual(max.loadCount, 0)
+        XCTAssertEqual(max.voiceIDRangeArms, 0)
+        XCTAssertTrue(ScriptedTelegramProtocol.snapshot().methods.isEmpty)
+
+        await model.start()
+        XCTAssertTrue(model.running)
+        XCTAssertEqual(max.voiceIDRangeArms, 1)
+        XCTAssertEqual(ScriptedTelegramProtocol.snapshot().offsets.first, -1)
+        model.stopByUser()
+        await model.start()
+        XCTAssertFalse(model.running)
+        XCTAssertEqual(max.voiceIDRangeArms, 1)
+    }
+
+    func testVoiceIDRangeJournalAcceptsOnlyFixedCodes() throws {
+        let model = makeModel(max: MockMaxWeb(), voiceIDRangeDiagnostic: true)
+        let stages: [RelayStage] = [.voiceIDRangeArmed, .voiceIDRangeAboveSafeMax, .voiceIDRangeSendRejected]
+        for stage in stages {
+            model.receive(["kind": "debug", "stage": "media", "code": stage.rawValue,
+                           "token": "PRIVATE_TOKEN", "url": "https://private.example",
+                           "videoId": "9007199254740993", "error": "PRIVATE_ERROR",
+                           "bytes": [1, 2, 3], "content": "PRIVATE_CONTENT"])
+        }
+        model.receive(["kind": "debug", "stage": "media", "code": "voiceIDRangePRIVATE_CODE"])
+        model.receive(["kind": "debug", "stage": "frame", "error": "PRIVATE_FRAME_ERROR"])
+        model.receive(["kind": "nav", "stage": "finish", "url": "https://private.example"])
+        XCTAssertEqual(model.lastDebug, "Вложение MAX — диагностическая отправка отклонена")
+        XCTAssertFalse(model.status.contains("https://private.example"))
+
+        let persisted = EventLog(fileURL: model.eventLog.fileURL).entries
+        XCTAssertEqual(Array(persisted.suffix(stages.count).map(\.event)), stages.map(EventLog.Event.relayStage))
+        XCTAssertEqual(persisted.count, stages.count + 1) // initial MAX connection
+        let raw = try String(contentsOf: model.eventLog.fileURL, encoding: .utf8)
+        for secret in ["PRIVATE", "https://", "9007199254740993", "bytes"] {
+            XCTAssertFalse(raw.contains(secret))
         }
     }
 
@@ -319,7 +376,7 @@ final class BridgeRegressionTests: XCTestCase {
         return ["update_id": id, "message": message]
     }
 
-    func testTelegramVoiceReachesRealMaxSendSeamWithoutCaption() async {
+    func testTelegramVoiceReachesMaxAsOggFileWithoutCaption() async {
         let max = MockMaxWeb()
         let model = makeModel(max: max)
         let now = Int(Date().timeIntervalSince1970)
@@ -335,7 +392,7 @@ final class BridgeRegressionTests: XCTestCase {
         await waitFor { max.sentMedia.count == 1 }
 
         guard let sent = max.sentMedia.first else { model.stopByUser(); return }
-        XCTAssertEqual(sent.kind.rawValue, "file", "MAX has no verified native voice attach; FILE is the playable fallback")
+        XCTAssertEqual(sent.kind, .file)
         XCTAssertEqual(sent.fileName, "voice.ogg")
         XCTAssertEqual(sent.mime, "audio/ogg")
         XCTAssertEqual(sent.data, opusOgg, "Opus/Ogg bytes must arrive unchanged")
@@ -344,6 +401,7 @@ final class BridgeRegressionTests: XCTestCase {
         XCTAssertEqual(snapshot.getFileIDs, ["VOICE-1"], "download must use the Telegram file_id")
         XCTAssertEqual(snapshot.downloadedPaths, ["VOICE-1"])
         XCTAssertFalse(snapshot.methods.contains("sendMessage"), "Telegram → MAX must not send back via Telegram")
+        XCTAssertEqual(max.voiceIDRangeArms, 0)
         XCTAssertEqual(model.count, 1)
         XCTAssertTrue(model.running)
         model.stopByUser()
@@ -365,15 +423,23 @@ final class BridgeRegressionTests: XCTestCase {
         await waitFor { max.sentMedia.count == 1 }
 
         guard let sent = max.sentMedia.first else { model.stopByUser(); return }
-        XCTAssertEqual(sent.kind.rawValue, "video", "a round note falls back to an ordinary MAX video")
+        XCTAssertEqual(sent.kind.rawValue, "videoNote", "a round note must reach the native-circle send seam")
         XCTAssertEqual(sent.fileName, "video_note.mp4")
         XCTAssertEqual(sent.mime, "video/mp4")
+        XCTAssertEqual(sent.duration, 5, "Telegram video_note duration must reach the native-circle attach")
         XCTAssertEqual(sent.data, mp4, "MP4 bytes must arrive unchanged")
         XCTAssertEqual(sent.text, "Анна:\n")
         let snapshot = ScriptedTelegramProtocol.snapshot()
         XCTAssertEqual(snapshot.getFileIDs, ["VIDEONOTE-1"])
         XCTAssertEqual(snapshot.downloadedPaths, ["VIDEONOTE-1"])
         XCTAssertEqual(model.count, 1)
+        // Synthetic fixture: fixed codes prove the Swift seam was reached.
+        // JavaScript upload stages are asserted in scripts/test-max-filter.js.
+        let codes = model.eventLog.entries.compactMap { entry -> String? in
+            guard case .relayStage(let stage) = entry.event else { return nil }
+            return stage.rawValue
+        }
+        XCTAssertEqual(codes, ["parsed", "downloaded", "sendStarted", "sendSucceeded"])
         model.stopByUser()
     }
 
@@ -393,6 +459,9 @@ final class BridgeRegressionTests: XCTestCase {
         await waitFor { max.sentMedia.count == 1 }
 
         guard let sent = max.sentMedia.first else { model.stopByUser(); return }
+        XCTAssertEqual(sent.kind, .file)
+        XCTAssertEqual(sent.fileName, "voice.ogg")
+        XCTAssertEqual(sent.mime, "audio/ogg")
         XCTAssertEqual(sent.text, "Анна:\nслушай")
         XCTAssertEqual(sent.data, bytes)
         XCTAssertEqual(max.sentTexts, [], "the caption rides with the media, not as a second message")
@@ -427,6 +496,30 @@ final class BridgeRegressionTests: XCTestCase {
         XCTAssertEqual(max.sentMedia.map(\.fileName), ["anim.gif", "video.mp4", "report.pdf"])
         XCTAssertEqual(max.sentMedia.map(\.mime), ["image/gif", "video/mp4", "application/pdf"])
         XCTAssertEqual(model.count, 3)
+        model.stopByUser()
+    }
+
+    func testOrdinaryAudioDocumentKeepsFileKind() async {
+        let max = MockMaxWeb()
+        let model = makeModel(max: max)
+        let now = Int(Date().timeIntervalSince1970)
+        let bytes = Data("ogg".utf8)
+        ScriptedTelegramProtocol.queue(files: ["AUDIO-DOC": bytes])
+        ScriptedTelegramProtocol.queue(updates: [
+            [],
+            [mediaUpdate(id: 67, date: now + 1, mediaKey: "document",
+                         media: ["file_id": "AUDIO-DOC", "file_name": "song.ogg",
+                                 "mime_type": "audio/ogg", "duration": 9])]
+        ])
+
+        await model.start()
+        await waitFor { max.sentMedia.count == 1 }
+
+        guard let sent = max.sentMedia.first else { model.stopByUser(); return }
+        XCTAssertEqual(sent.kind.rawValue, "file", "an audio document is not a Telegram voice")
+        XCTAssertEqual(sent.fileName, "song.ogg")
+        XCTAssertEqual(sent.mime, "audio/ogg")
+        XCTAssertEqual(sent.duration, 9, "duration is forwarded, but the FILE path is kept")
         model.stopByUser()
     }
 

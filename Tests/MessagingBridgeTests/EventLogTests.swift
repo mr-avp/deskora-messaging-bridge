@@ -113,4 +113,51 @@ final class EventLogTests: XCTestCase {
         XCTAssertLessThanOrEqual(log.entries.count, 10)
     }
 
+    // Synthetic fixtures only: fixed stage codes, no live payload or identifiers.
+    func testRelayStageCodesPersistWithoutContent() throws {
+        let log = EventLog(fileURL: tempURL)
+        let stages: [RelayStage] = [.parsed, .downloaded, .uploadRegistered,
+                                    .uploaded, .filePostIncomplete, .filePostRejected,
+                                    .fileProcessingConfirmed, .fileProcessingRejected,
+                                    .fileProcessingTimeout, .attachBuilt, .sendAccepted,
+                                    .sendRejectedWithCode, .sendRejectedWithError,
+                                    .sendRejectedNoDetail]
+        for stage in stages { log.record(.relayStage(stage), level: .debug) }
+        let raw = try String(contentsOf: tempURL)
+        XCTAssertTrue(raw.contains("relayStage.parsed"))
+        XCTAssertTrue(raw.contains("relayStage.sendAccepted"))
+        XCTAssertTrue(raw.contains("relayStage.sendRejectedWithCode"))
+        XCTAssertTrue(raw.contains("relayStage.sendRejectedNoDetail"))
+        let forbidden = ["secret", "token", "http://", "https://", "chat", "user", "password"]
+        for word in forbidden {
+            XCTAssertFalse(raw.lowercased().contains(word), "log contains forbidden word: \(word)")
+        }
+        let reloaded = EventLog(fileURL: tempURL)
+        XCTAssertEqual(reloaded.entries.count, stages.count)
+        XCTAssertEqual(reloaded.entries.map(\.event), stages.map(EventLog.Event.relayStage))
+        XCTAssertEqual(reloaded.entries.first?.event, .relayStage(.parsed))
+        XCTAssertEqual(reloaded.entries.last?.event, .relayStage(.sendRejectedNoDetail))
+    }
+
+    func testVoiceProtocolStagesRoundTripOnlyAllowlistedIdentifiers() throws {
+        let log = EventLog(fileURL: tempURL)
+        let known = "voiceSend.error.user.restricted.send"
+        let knownStage = try XCTUnwrap(RelayStage(rawValue: known))
+        XCTAssertTrue(knownStage.isFailure)
+        log.record(.relayStage(knownStage), level: .warning)
+        XCTAssertEqual(EventLog(fileURL: tempURL).entries.last?.event, .relayStage(knownStage))
+
+        let unknown = "voiceSend.private.person.name"
+        XCTAssertNil(RelayStage(rawValue: unknown))
+        let decoded = try JSONDecoder().decode(EventLog.Event.self, from: Data("\"relayStage.\(unknown)\"".utf8))
+        XCTAssertEqual(decoded, .relayStage(.unknown))
+    }
+
+    // Synthetic fixture: an unrecognised code must not become a known stage.
+    func testUnknownRelayStageDecodesAsUnknown() throws {
+        let data = Data("\"relayStage.notARealStage\"".utf8)
+        let event = try JSONDecoder().decode(EventLog.Event.self, from: data)
+        XCTAssertEqual(event, .relayStage(.unknown))
+    }
+
 }
