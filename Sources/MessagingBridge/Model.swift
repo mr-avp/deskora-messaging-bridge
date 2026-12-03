@@ -228,6 +228,7 @@ enum MaxPageLoad: Equatable {
     @Published var experimentalTGIDs: [String] = ["", ""]
     private var experimentalStates: [TwoRouteState] = []
     private var experimentalPoll: Task<Void, Never>?
+    private var experimentalStartupID: UUID?
     private var experimentalRunID = UUID()
     private var experimentalOffset = 0
     private var experimentalStarted = 0
@@ -244,14 +245,14 @@ enum MaxPageLoad: Equatable {
     func isSectionAvailable(_ section: AppSection) -> Bool { true }
 
     /// Persisted, immediately effective mode selection. The confirmation gate
-    /// for a running bridge lives in the UI (`selectMode` only arms the
+    /// for a starting or running bridge lives in the UI (`selectMode` only arms the
     /// switch); `confirmModeSwitch` performs it. A switch never starts the
     /// newly selected mode — the manual stop below sets `userStopped`, which
     /// is exactly the latch that blocks auto-start/recovery until the user
     /// explicitly starts the new mode.
     func selectMode(_ mode: AccountTwoRoutes.Mode) {
         guard mode != selectedMode else { pendingModeSwitch = nil; return }
-        guard !bridgeRunning(for: selectedMode) else {
+        guard !modeSwitchNeedsConfirmation else {
             pendingModeSwitch = mode
             return
         }
@@ -267,31 +268,52 @@ enum MaxPageLoad: Equatable {
         pendingModeSwitch = nil
     }
 
-    private func bridgeRunning(for mode: AccountTwoRoutes.Mode) -> Bool {
-        if let override = bridgeRunningOverride { return override(mode) }
-        return mode == .account ? account.running : running
+    private var modeSwitchNeedsConfirmation: Bool {
+        if let override = bridgeRunningOverride { return override(selectedMode) }
+        if selectedMode == .account { return account.running || account.isStarting }
+        return running || botBridgeStarting || experimentalRunning || experimentalStartupID != nil
     }
 
     private func performModeSwitch(to mode: AccountTwoRoutes.Mode) {
-        let old = selectedMode
-        stopBridgeBeforeModeSwitch(old)
+        queuedStartGeneration = UUID()
+        modeGeneration = UUID()
+        userStopped = true
+        switch selectedMode {
+        case .account:
+            let reason = L10n.text("mode_switch_stop_telegram_account_bridge")
+            account.stopByUser(reason: reason)
+            account.invalidateMAXConnection(reason: reason)
+            finishMAXProcessRecovery(.maxPageRetryCancelled)
+        case .bot:
+            stopByUser(L10n.text("mode_switch_stop_telegram_bot_bridge"))
+            botConnecting = false
+        }
+
+        maxReady = false
+        accountMAXSession = nil
+        maxPageLoad = .idle
         selectedMode = mode
         accountEnabled = (mode == .account)
         account.setEnabled(accountEnabled)
-        max.accountGroupDiscovery = accountEnabled
+        if accountEnabled {
+            accountPanelPolicy = MaxPanelAutoHidePolicy()
+            if !maxPanelVisible { _ = accountPanelPolicy.onManualToggle(visible: false) }
+            status = L10n.text("sign_in_to_max_instruction")
+        } else {
+            loadBotConfigurationIfNeeded()
+        }
         AccountTwoRoutes.setMode(mode, defaults: defaults)
-        // The stopped bridge was stopped by the user; the new mode never
-        // auto-starts (existing `userStopped` latch blocks auto-start/recovery).
-        userStopped = true
+        syncAutoOpenTarget()
+        max.accountGroupDiscovery = accountEnabled
         pendingModeSwitch = nil
     }
 
-    private func stopBridgeBeforeModeSwitch(_ mode: AccountTwoRoutes.Mode) {
-        switch mode {
-        case .account: account.stopByUser(reason: L10n.text("mode_switch_stop_telegram_account_bridge"))
-        case .bot:
-            if experimentalRunning { stopExperimentalByUser() }
-            else { stopByUser(L10n.text("mode_switch_stop_telegram_bot_bridge")) }
+    /// Capture the mode before dispatching a Start or Restart from the UI.
+    func enqueueStart(_ action: @escaping @MainActor () async -> Void) {
+        let generation = queuedStartGeneration
+        Task { [weak self] in
+            guard let self, !self.terminating, self.queuedStartGeneration == generation else { return }
+            await action()
         }
     }
 
@@ -325,6 +347,9 @@ enum MaxPageLoad: Equatable {
     @Published private var startupID: UUID?
     private var offset = 0
     private var didAutoStart = false
+    private var queuedStartGeneration = UUID()
+    private var modeGeneration = UUID()
+    private var didLoadBotConfiguration = false
     private var userStopped = false
     private var recoveryBlocked = false
     private var terminating = false
@@ -333,6 +358,7 @@ enum MaxPageLoad: Equatable {
     /// re-enabling so a late disable cannot land after our enable.
     private var disableTask: Task<Void, Never>?
     private var enableTask: Task<Void, Error>?
+    private var botRelayGeneration = UUID()
     private var recoveryGeneration: Int = 0
     private var wakeObserver: NSObjectProtocol?
     private let defaults: UserDefaults
@@ -357,7 +383,7 @@ enum MaxPageLoad: Equatable {
         self.selectedMode = savedMode
         let useAccount = accountEnabled ?? (savedMode == .account)
         self.accountEnabled = useAccount
-        self.experimentalEnabled = !useAccount && (experimentalEnabled ?? ExperimentalTwoRoutes.isRequested())
+        self.experimentalEnabled = experimentalEnabled ?? ExperimentalTwoRoutes.isRequested()
         self.eventLog = eventLog ?? EventLog()
         self.max = max ?? MaxWeb()
         self.max.accountGroupDiscovery = useAccount
@@ -369,17 +395,14 @@ enum MaxPageLoad: Equatable {
         self.max.onMessage = { [weak self] data in
             self?.receive(data)
         }
-        if useAccount {
-            self.max.onContentProcessTerminated = { [weak self] in
-                self?.recoverTerminatedMAXProcess()
-            }
+        self.max.onContentProcessTerminated = { [weak self] in
+            self?.recoverTerminatedMAXProcess()
         }
         selectedSection = runtimeSection
         if useAccount {
             status = L10n.text("sign_in_to_max_instruction")
         } else {
-            loadConnections()
-            loadExperimentalPairs()
+            loadBotConfigurationIfNeeded()
         }
         loadSettings()
         refreshLoginItemStatus()
@@ -604,10 +627,8 @@ enum MaxPageLoad: Equatable {
             } else if experimentalRunning {
                 // Same re-arm rule, but for both validated chats of the
                 // experiment. No navigation: the session stays where it is.
-                Task { [weak self] in
-                    guard let self else { return }
-                    try? await self.max.configure(chats: self.experimentalPairs.map(\.maxID), enabled: true)
-                }
+                let chats = experimentalPairs.map(\.maxID)
+                configureBotRelay { try await $0.configure(chats: chats, enabled: true) }
             } else if running {
                 // Every `ready` marks a freshly authenticated MAX JS world (new
                 // socket or reloaded page), where the relay's `enabled`/`chat`
@@ -615,10 +636,8 @@ enum MaxPageLoad: Equatable {
                 // false→true transition: if the `disconnected` event was missed
                 // (page navigated away), maxReady stayed true and a stale-ready
                 // would leave sends rejected as "offline" while the UI is green.
-                Task { [weak self] in
-                    guard let self else { return }
-                    try? await self.max.configure(chat: self.maxID, enabled: true)
-                }
+                let target = maxID
+                configureBotRelay { try await $0.configure(chat: target, enabled: true) }
             }
             autoStartIfNeeded()
             if !running && autoRecover && !userStopped && !recoveryBlocked { scheduleRecovery(reason: L10n.text("max_ready")) }
@@ -713,16 +732,11 @@ enum MaxPageLoad: Equatable {
                 account.stopForMAXDisconnect(reason: L10n.text("max_disconnected_waiting_to_reconnect"))
                 return
             }
-            if experimentalEnabled {
-                // No forced navigation and no recovery in the experiment.
-                // A disconnect only stops it visibly; restart is manual.
-                if experimentalRunning {
-                    Task { [weak self] in
-                        await self?.stopExperimental(reason: L10n.text("max_disconnected_experiment_stopped_start_it_manually"))
-                    }
-                }
+            if experimentalRunning || experimentalStartupID != nil {
+                retireExperimental(reason: L10n.text("max_disconnected_experiment_stopped_start_it_manually"))
                 return
             }
+            if experimentalEnabled && !running && startupID == nil { return }
             reloadMAXIfNeeded()
             if !voiceIDRangeDiagnostic, autoRecover, !userStopped, !recoveryBlocked {
                 stop(L10n.text("max_disconnected_the_bridge_will_recover_automatically"), manual: false)
@@ -822,12 +836,16 @@ enum MaxPageLoad: Equatable {
             return
         }
         guard maxReady, !running, !busy else { return }
-        busy = true; defer { busy = false }
+        let generation = modeGeneration
+        busy = true
+        defer { if modeGeneration == generation { busy = false } }
         do {
             let groups = try await max.refreshGroups()
+            guard modeGeneration == generation else { return }
             apply(groups: groups)
             status = groups.isEmpty ? L10n.text("max_has_yet_to_return_groups") : L10n.text("max_group_list_updated")
         } catch {
+            guard modeGeneration == generation else { return }
             status = L10n.text("could_not_refresh_max_groups_check_your")
         }
     }
@@ -839,12 +857,15 @@ enum MaxPageLoad: Equatable {
     }
 
     private func connectTelegram(token value: String, remember: Bool) async {
+        let generation = modeGeneration
         busy = true
         botConnecting = true
         botConnectionIssue = .error
         defer {
-            busy = false
-            botConnecting = false
+            if modeGeneration == generation {
+                busy = false
+                botConnecting = false
+            }
         }
         do {
             guard value.range(of: #"^[0-9]+:[A-Za-z0-9_-]+$"#, options: .regularExpression) != nil else {
@@ -854,7 +875,9 @@ enum MaxPageLoad: Equatable {
             }
             let api = makeTelegram(value)
             let me = try await api.call("getMe") as? [String: Any] ?? [:]
+            guard modeGeneration == generation else { return }
             let hook = try await api.call("getWebhookInfo") as? [String: Any] ?? [:]
+            guard modeGeneration == generation else { return }
             guard (hook["url"] as? String ?? "").isEmpty else {
                 status = L10n.text("the_bot_is_already_configured_for_another"); return
             }
@@ -876,6 +899,7 @@ enum MaxPageLoad: Equatable {
             eventLog.record(.telegramConnect)
             Task { await refreshSavedGroupTitles() }
         } catch {
+            guard modeGeneration == generation else { return }
             if let error = error as? TelegramError, [401, 403].contains(error.code) {
                 botConnectionIssue = .authenticationRequired
             }
@@ -897,22 +921,26 @@ enum MaxPageLoad: Equatable {
     }
 
     func restoreAndConnect() async {
-        guard !accountEnabled, telegram == nil, !running, !busy,
+        guard !Task.isCancelled, !accountEnabled, telegram == nil, !running, !busy,
               let saved = savedBotToken.restore() else { return }
+        let generation = modeGeneration
         rememberBotToken = true
         await connectTelegram(token: saved, remember: false)
-        if telegram != nil {
-            await refreshSavedGroupTitles()
-            autoStartIfNeeded()
-        }
+        guard generation == modeGeneration, telegram != nil else { return }
+        await refreshSavedGroupTitles()
+        guard generation == modeGeneration else { return }
+        autoStartIfNeeded()
     }
 
     func discover() async {
-        guard !running, !busy, let api = telegram else { return }
+        guard !accountEnabled, !running, !busy, let api = telegram else { return }
+        let generation = modeGeneration
         status = L10n.text("looking_for_a_group_add_the_bot")
-        busy = true; defer { busy = false }
+        busy = true
+        defer { if modeGeneration == generation { busy = false } }
         do {
             let updates = try await api.updates(offset: offset, timeout: 0)
+            guard modeGeneration == generation else { return }
             botAPIReachable = true
             if loadedBotTelegramIDs == nil { loadedBotTelegramIDs = [] }
             for update in updates {
@@ -935,6 +963,7 @@ enum MaxPageLoad: Equatable {
                 status = L10n.text("select_two_groups_and_start_the_bridge")
             }
         } catch {
+            guard modeGeneration == generation else { return }
             botAPIReachable = false
             status = L10n.text("could_not_find_a_group_check_the")
         }
@@ -1068,17 +1097,22 @@ enum MaxPageLoad: Equatable {
         // saved settings still have auto-relay enabled.
         guard !voiceIDRangeDiagnostic, !experimentalEnabled, !accountEnabled, autoRelay, !didAutoStart, !running, !busy, canStart, !userStopped, !recoveryBlocked, recoveryTask == nil, !recovering else { return }
         didAutoStart = true
-        Task { await start() }
+        enqueueStart { [weak self] in
+            guard let self, self.autoRelay, !self.userStopped, !self.recoveryBlocked else { return }
+            await self.start()
+        }
     }
     var hasTelegram: Bool { telegram != nil }
     func refreshSavedGroupTitles() async {
-        guard let api = telegram else { return }
+        guard !accountEnabled, let api = telegram else { return }
+        let generation = modeGeneration
         var changed = false
         for index in connections.indices {
             let id = connections[index].tgID
             if connections[index].tgTitle != nil { continue }
-            if let chat = try? await api.call("getChat", ["chat_id": id]) as? [String: Any],
-               telegram === api, connections.indices.contains(index), connections[index].tgID == id,
+            let chat = try? await api.call("getChat", ["chat_id": id]) as? [String: Any]
+            guard generation == modeGeneration else { break }
+            if let chat, telegram === api, connections.indices.contains(index), connections[index].tgID == id,
                let title = chat["title"] as? String, !title.isEmpty {
                 if let type = chat["type"] as? String, type == "group" || type == "supergroup" {
                     loadedBotTelegramIDs = (loadedBotTelegramIDs ?? []).union([id])
@@ -1098,7 +1132,7 @@ enum MaxPageLoad: Equatable {
     }
     var canSaveConnection: Bool { maxGroups.contains(where: { $0.id == maxID }) && tgGroups.contains(where: { $0.id == tgID }) }
     var canStart: Bool {
-        !accountEnabled && !didArmVoiceIDRange && telegram != nil && maxReady &&
+        !accountEnabled && !experimentalRunning && !didArmVoiceIDRange && telegram != nil && maxReady &&
             maxGroups.contains(where: { $0.id == maxID }) && tgGroups.contains(where: { $0.id == tgID }) && !busy
     }
     /// Single funnel for Telegram → MAX text send paths (including split parts).
@@ -1194,6 +1228,13 @@ enum MaxPageLoad: Equatable {
             ?? legacyDefaults?.data(forKey: "family-relay.connections")
             ?? plistConnections
     }
+    private func loadBotConfigurationIfNeeded() {
+        guard !didLoadBotConfiguration else { return }
+        didLoadBotConfiguration = true
+        loadConnections()
+        loadExperimentalPairs()
+    }
+
     private func loadConnections() {
         let data = Self.savedConnectionsData(defaults: defaults)
         guard let data, let decoded = try? JSONDecoder().decode([BridgeConnection].self, from: data) else { return }
@@ -1213,7 +1254,6 @@ enum MaxPageLoad: Equatable {
             maxID = first.maxID
             tgID = first.tgID
         }
-        updateConnectionTitles()
     }
     func restartBotBridge() async {
         guard canRestartBotBridge else { return }
@@ -1222,7 +1262,7 @@ enum MaxPageLoad: Equatable {
     }
 
     func start(cancelRecovery: Bool = true) async {
-        guard !accountEnabled else { return }
+        guard !accountEnabled, !terminating, !Task.isCancelled, !experimentalRunning else { return }
         // A start initiated by the user (or by auto-start) clears the latch that
         // an earlier manual stop set. Recovery calls start(cancelRecovery:false)
         // and must keep respecting an explicit user stop.
@@ -1265,8 +1305,7 @@ enum MaxPageLoad: Equatable {
             if let pendingDisable = disableTask { await pendingDisable.value }
             guard startupID == thisStartup, !userStopped, !recoveryBlocked else { return }
             let target = maxID
-            let enabling = Task { try await max.configure(chat: target, enabled: true) }
-            enableTask = enabling
+            let enabling = configureBotRelay { try await $0.configure(chat: target, enabled: true) }
             try await enabling.value
             guard startupID == thisStartup, !userStopped, !recoveryBlocked else { return }
             enableTask = nil
@@ -1509,14 +1548,14 @@ enum MaxPageLoad: Equatable {
     }
 
     var experimentalCanStart: Bool {
-        experimentalEnabled && ExperimentalPair.validate(experimentalPairs) && telegram != nil &&
-            maxReady && !busy && !experimentalRunning
+        !accountEnabled && experimentalEnabled && ExperimentalPair.validate(experimentalPairs) && telegram != nil &&
+            maxReady && !busy && !running && !experimentalRunning
     }
 
     var startExperimentalBlockedReason: String? {
         if !experimentalEnabled { return L10n.text("the_experiment_is_disabled_start_the_app") }
         if experimentalRunning { return nil }
-        if busy { return L10n.text("the_standard_bridge_is_starting") }
+        if running || busy { return L10n.text("the_standard_bridge_is_starting") }
         if !ExperimentalPair.validate(experimentalPairs) { return L10n.text("select_and_save_two_max_telegram_pairs") }
         if telegram == nil { return L10n.text("the_telegram_bot_is_disconnected_enter_its") }
         if !maxReady { return L10n.text("max_is_disconnected_sign_in_to_max") }
@@ -1670,18 +1709,30 @@ enum MaxPageLoad: Equatable {
     /// Explicit manual start. One getUpdates poller, one MAX session, one
     /// delivery task per route; no navigation, no auto start, no recovery.
     func startExperimental() async {
-        guard !accountEnabled, !experimentalRunning else { return }
+        guard !accountEnabled, !terminating, !Task.isCancelled, !experimentalRunning else { return }
         if let reason = startExperimentalBlockedReason { experimentalStatus = reason; return }
         guard let api = telegram else { return }
-        busy = true
-        defer { busy = false }
         let current = UUID()
+        experimentalStartupID = current
+        busy = true
+        defer {
+            if experimentalStartupID == current {
+                experimentalStartupID = nil
+                busy = false
+            }
+        }
         do {
             // Drop pre-existing updates; the experiment never exports history.
             let latest = try await api.updates(offset: -1, timeout: 0)
+            guard experimentalStartupID == current else { return }
             experimentalOffset = (latest.last?["update_id"] as? Int ?? -1) + 1
             if let pendingDisable = disableTask { await pendingDisable.value }
-            try await max.configure(chats: experimentalPairs.map(\.maxID), enabled: true)
+            guard experimentalStartupID == current else { return }
+            let chats = experimentalPairs.map(\.maxID)
+            let enabling = configureBotRelay { try await $0.configure(chats: chats, enabled: true) }
+            try await enabling.value
+            guard experimentalStartupID == current else { return }
+            enableTask = nil
             experimentalStates = experimentalPairs.map { _ in TwoRouteState() }
             experimentalSkipped = [0, 0]
             experimentalSent = [0, 0]
@@ -1803,12 +1854,18 @@ enum MaxPageLoad: Equatable {
                 })
             }
         } catch {
-            experimentalStatus = L10n.text("could_not_start_the_experiment_check_your")
-            try? await max.configure(chats: [], enabled: false)
+            guard experimentalStartupID == current else { return }
+            retireExperimental(reason: L10n.text("could_not_start_the_experiment_check_your"))
         }
     }
 
     func stopExperimental(reason: String = L10n.text("experiment_stopped_start_it_manually")) async {
+        retireExperimental(reason: reason)
+    }
+
+    private func retireExperimental(reason: String) {
+        if experimentalStartupID != nil { busy = false }
+        experimentalStartupID = nil
         experimentalRunning = false
         experimentalRunID = UUID()
         experimentalPoll?.cancel()
@@ -1818,20 +1875,48 @@ enum MaxPageLoad: Equatable {
         }
         experimentalStates = []
         experimentalStatus = reason
-        disableTask = Task { [weak self] in
-            guard let self else { return }
-            try? await self.max.configure(chats: [], enabled: false)
-        }
+        scheduleBotDisable { try await $0.configure(chats: [], enabled: false) }
     }
 
     func stopExperimentalByUser() {
-        Task { await stopExperimental() }
+        queuedStartGeneration = UUID()
+        retireExperimental(reason: L10n.text("experiment_stopped_start_it_manually"))
+    }
+
+    @discardableResult
+    private func configureBotRelay(_ configure: @escaping @MainActor (MaxWeb) async throws -> Void) -> Task<Void, Error> {
+        let previous = enableTask
+        let generation = botRelayGeneration
+        let task = Task { [weak self] in
+            _ = try? await previous?.value
+            try Task.checkCancellation()
+            guard let self, self.botRelayGeneration == generation else { throw CancellationError() }
+            try await configure(self.max)
+        }
+        enableTask = task
+        return task
+    }
+
+    /// Chain teardown after any submitted enable, including a late WebKit completion.
+    private func scheduleBotDisable(_ configure: @escaping @MainActor (MaxWeb) async throws -> Void) {
+        botRelayGeneration = UUID()
+        let enabling = enableTask
+        enableTask = nil
+        enabling?.cancel()
+        let previousDisable = disableTask
+        let web = max
+        disableTask = Task {
+            await previousDisable?.value
+            _ = try? await enabling?.value
+            try? await configure(web)
+        }
     }
 
     func stop(_ reason: String = L10n.text("bridge_turned_off"), manual: Bool = true) {
         running = false; busy = false; startupID = nil; runID = UUID(); poll?.cancel(); deliver?.cancel()
         botBridgeFailed = !manual
         if manual {
+            queuedStartGeneration = UUID()
             userStopped = true
             cancelRecovery()
             if !terminating { eventLog.record(.bridgeStopManual, level: .info) }
@@ -1840,14 +1925,11 @@ enum MaxPageLoad: Equatable {
         }
         // Internal stops preserve recovery attempt/backoff and do not cancel an active recovery owner.
         queue.removeAll(); status = reason
-        let enabling = enableTask
-        enableTask = nil
-        let previousDisable = disableTask
-        let target = maxID
-        disableTask = Task { [weak self] in
-            await previousDisable?.value
-            _ = try? await enabling?.value
-            try? await self?.max.configure(chat: target, enabled: false)
+        if experimentalRunning || experimentalStartupID != nil {
+            retireExperimental(reason: L10n.text("experiment_stopped_start_it_manually"))
+        } else {
+            let target = maxID
+            scheduleBotDisable { try await $0.configure(chat: target, enabled: false) }
         }
     }
     func stopByUser(_ reason: String = L10n.text("bridge_turned_off")) {
@@ -1909,17 +1991,17 @@ enum MaxPageLoad: Equatable {
                 }
                 // Try to restore Telegram if needed.
                 await self.restoreAndConnectIfPossible()
-                let can = await MainActor.run { self.canStart }
+                let can = await MainActor.run {
+                    self.recoveryGeneration == generation && self.canStart && !self.userStopped
+                }
                 if can {
                     await self.start(cancelRecovery: false)
-                    let done = await MainActor.run { self.running }
-                    if done {
-                        await MainActor.run {
-                            self.recovering = false
-                            self.recoveryAttempt = 0
-                            self.recoveryTask = nil
-                            self.eventLog.record(.recoverySuccess, level: .info)
-                        }
+                    guard self.recoveryGeneration == generation else { return }
+                    if self.running {
+                        self.recovering = false
+                        self.recoveryAttempt = 0
+                        self.recoveryTask = nil
+                        self.eventLog.record(.recoverySuccess, level: .info)
                         return
                     }
                 }

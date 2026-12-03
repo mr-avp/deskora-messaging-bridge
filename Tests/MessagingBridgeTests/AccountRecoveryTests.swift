@@ -842,6 +842,32 @@ final class AccountRecoveryTests: XCTestCase {
         XCTAssertEqual(transport.groupRequests.count, 2)
     }
 
+    func testModeSwitchConfirmsAndRetiresAccountStartWhileGroupsAreLoading() async throws {
+        let (model, max, _, session, _) = make(savedPairs: savedPairs())
+        let account = model.account
+        defer { account.shutdown() }
+        max.deferGroups = true
+        for index in 1...2 { AccountGroupFixtures.addGroup(index, to: session) }
+        connectBoth(model, session)
+        await waitFor { max.groupRequests == 1 && account.telegramAvailability.count == 2 }
+        let start = Task { await account.start() }
+        await waitFor { account.wantsRunning }
+
+        model.selectMode(.bot)
+        XCTAssertEqual(model.pendingModeSwitch, .bot)
+        XCTAssertEqual(model.runtimeMode, .account)
+        model.confirmModeSwitch()
+        XCTAssertEqual(model.runtimeMode, .bot)
+        model.selectMode(.account)
+        try max.completeGroups(1, with: .success(AccountGroupFixtures.maxGroups(2)))
+        await start.value
+
+        XCTAssertTrue(account.telegramConnected)
+        XCTAssertFalse(account.wantsRunning)
+        XCTAssertFalse(account.running)
+        XCTAssertTrue(max.configurations.isEmpty)
+    }
+
     func testTelegramDisconnectCancelsPendingStartAndDoesNotResumeItOnReconnect() async throws {
         let (model, max, transport, session, _) = make(savedPairs: savedPairs(), autoGroupPages: false)
         let account = model.account

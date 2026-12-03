@@ -11,14 +11,25 @@ import XCTest
 @MainActor
 final class NarrowSettingsLayoutTests: XCTestCase {
     private struct Fixture: View {
-        @Binding var selection: SettingsPane
+        @ObservedObject var state: FixtureState
+        let recordTabFrames: ([SettingsPane: CGRect]) -> Void
 
         private var entries: [NarrowTabBar<SettingsPane>.Entry] {
             SettingsPane.allCases.map { .init(item: $0, title: $0.tabTitle, fullTitle: $0.title) }
         }
 
         var body: some View {
-            NarrowPaneScaffold(tabs: NarrowTabBar(entries: entries, selection: $selection)) {
+            let tabs = NarrowTabBar(entries: entries, selection: $state.selection)
+                .overlayPreferenceValue(NarrowTabBounds<SettingsPane>.self) { bounds in
+                    GeometryReader { proxy in
+                        Color.clear
+                            .allowsHitTesting(false)
+                            .onGeometryChange(for: [SettingsPane: CGRect].self) { _ in
+                                bounds.mapValues { proxy[$0] }
+                            } action: { recordTabFrames($0) }
+                    }
+                }
+            NarrowPaneScaffold(tabs: tabs) {
                 Text("Длинный заголовок настройки, который раньше вылезал за пределы панели")
                     .font(.title2.bold())
                 Picker("Группа MAX с очень длинным названием", selection: .constant("")) {
@@ -34,8 +45,13 @@ final class NarrowSettingsLayoutTests: XCTestCase {
         }
     }
 
+    private final class FixtureState: ObservableObject {
+        @Published var selection: SettingsPane = .experimental
+    }
+
     private var windows: [NSWindow] = []
-    private var selection: SettingsPane = .experimental
+    private let state = FixtureState()
+    private var tabFrames: [SettingsPane: CGRect] = [:]
 
     override func tearDown() {
         for window in windows {
@@ -48,8 +64,7 @@ final class NarrowSettingsLayoutTests: XCTestCase {
 
     private func makeWindow() -> NSHostingView<Fixture> {
         _ = NSApplication.shared
-        let binding = Binding(get: { self.selection }, set: { self.selection = $0 })
-        let hosting = NSHostingView(rootView: Fixture(selection: binding))
+        let hosting = NSHostingView(rootView: Fixture(state: state) { [weak self] in self?.tabFrames = $0 })
         let window = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: 400, height: 600),
             styleMask: [.titled, .resizable],
@@ -102,24 +117,21 @@ final class NarrowSettingsLayoutTests: XCTestCase {
         XCTAssertTrue(frame(document).height > frame(scrollViews.first!).height,
                       "tall content must be reachable by vertical scrolling")
 
-        // Tab buttons render in a single row that fits the pane. SwiftUI
-        // renders buttons as KeyViewProxy on this SDK; select the top row by
-        // geometry rather than relying on an AppKit private class name.
-        var tabFrames: [NSRect] = []
-        for view in allViews {
-            let f = frame(view)
-            if f.minY >= 0 && f.minY < 40 && f.width > 40 && f.width < 120 {
-                tabFrames.append(f)
-            }
+        // A button can have separate key-view and focus-ring frames in AppKit.
+        // Measure the SwiftUI button bounds so neither can count as a tab.
+        XCTAssertEqual(Set(tabFrames.keys), Set(SettingsPane.allCases))
+        let ordered = SettingsPane.allCases.compactMap { tabFrames[$0] }
+        for f in ordered {
+            XCTAssertGreaterThan(f.width, 40)
+            XCTAssertGreaterThan(f.height, 0)
+            XCTAssertGreaterThanOrEqual(f.minX, 0)
+            XCTAssertLessThanOrEqual(f.maxX, content.bounds.width)
+            XCTAssertGreaterThanOrEqual(f.minY, 0)
+            XCTAssertLessThanOrEqual(f.maxY, frame(scrollViews.first!).minY)
+            XCTAssertEqual(f.midY, ordered.first?.midY ?? -1)
         }
-        // SwiftUI renders each button as a KeyViewProxy plus a focus ring with
-        // the same frame; count distinct rects, not backing views.
-        let distinct = Array(Set(tabFrames.map { NSStringFromRect($0) }))
-        XCTAssertEqual(distinct.count, SettingsPane.allCases.count, "all Bot API controls must be reachable")
-        for rect in distinct {
-            let f = NSRectFromString(rect)
-            XCTAssertGreaterThanOrEqual(f.minX, -1)
-            XCTAssertLessThanOrEqual(f.maxX, 401)
+        for (left, right) in zip(ordered, ordered.dropFirst()) {
+            XCTAssertLessThanOrEqual(left.maxX, right.minX)
         }
 
         // Long pickers/text must stay inside the pane too.
@@ -139,10 +151,10 @@ final class NarrowSettingsLayoutTests: XCTestCase {
         guard let content = hosting.window?.contentView else {
             XCTFail("no window content"); return
         }
-        XCTAssertEqual(selection, .experimental)
+        XCTAssertEqual(state.selection, .experimental)
 
         for pane in SettingsPane.allCases {
-            selection = pane
+            state.selection = pane
             settle(hosting)
             let document = (descendants(of: content).compactMap { $0 as? NSScrollView })
                 .first?.documentView

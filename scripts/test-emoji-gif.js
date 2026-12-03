@@ -13,7 +13,7 @@ const hostAdapter = `const emitToHost = x => {
         if (window.chrome && window.chrome.webview && window.chrome.webview.postMessage) {
           window.chrome.webview.postMessage(x);
         } else if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.relay) {
-          window.webkit.messageHandlers.relay.postMessage(x);
+          window.webkit.messageHandlers.relay.postMessage(documentGeneration === null ? x : {...x, documentGeneration});
         }
       };
       const post = x => { try { emitToHost(x); } catch (_) {} };`;

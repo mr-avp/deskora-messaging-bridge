@@ -9,16 +9,22 @@ private final class TwoRouteMax: MaxWeb {
     private(set) var sentMedia: [(chat: String, kind: MaxMediaKind, text: String, fileName: String, mime: String, duration: Int?, data: Data)] = []
     private(set) var configureCalls: [[String]] = []
     private(set) var loadCount = 0
+    var pauseEnabling: (() async -> Void)?
+    private(set) var relayEnabled = false
     var failingMaxIDs: Set<String> = []
     var failingMediaMaxIDs: Set<String> = []
     enum SendFailure: Error { case rejected }
 
     override func load() { loadCount += 1 }
     override func configure(chat: String, enabled: Bool) async throws {
+        if enabled { await pauseEnabling?() }
         configureCalls.append([chat])
+        relayEnabled = enabled
     }
     override func configure(chats: [String], enabled: Bool) async throws {
+        if enabled { await pauseEnabling?() }
         configureCalls.append(chats)
+        relayEnabled = enabled
     }
     override func send(chat: String, text: String) async throws {
         sentTexts.append((chat, text))
@@ -200,13 +206,15 @@ final class ExperimentalTwoRoutesTests: XCTestCase {
         let suite = "TwoRoutes." + UUID().uuidString
         suites.append(suite)
         let defaults = UserDefaults(suiteName: suite)!
+        AccountTwoRoutes.setMode(.bot, defaults: defaults)
         preset?(defaults)
         let dir = FileManager.default.temporaryDirectory
             .appendingPathComponent("TwoRoutes-\(UUID().uuidString)", isDirectory: true)
         dirs.append(dir)
         let max = TwoRouteMax()
         let model = Model(defaults: defaults, eventLog: EventLog(fileURL: dir.appendingPathComponent("events.jsonl")),
-                          max: max, experimentalEnabled: experimentalEnabled, accountEnabled: false)
+                          max: max, experimentalEnabled: experimentalEnabled, accountEnabled: false,
+                          accountJournal: AccountTwoRoutesJournal(fileURL: dir.appendingPathComponent("account.jsonl")))
         model.receive(["kind": "ready", "groups": [
             ["id": "-2001", "title": "Тестовая группа"],
             ["id": "-2002", "title": "Тестовая группа2"]
@@ -270,6 +278,82 @@ final class ExperimentalTwoRoutesTests: XCTestCase {
             }
             try? await Task.sleep(for: .milliseconds(10))
         }
+    }
+
+    func testModeSwitchRetiresExperimentalStartWhileMAXEnableIsInFlight() async throws {
+        let (model, max) = makeModel()
+        configurePairs(model)
+        var pending: CheckedContinuation<Void, Never>?
+        max.pauseEnabling = { await withCheckedContinuation { pending = $0 } }
+        let start = Task { await model.startExperimental() }
+        await waitFor { pending != nil }
+        let enable = try XCTUnwrap(pending)
+
+        model.selectMode(.account)
+        XCTAssertEqual(model.pendingModeSwitch, .account)
+        XCTAssertEqual(model.runtimeMode, .bot)
+        model.confirmModeSwitch()
+        XCTAssertEqual(model.runtimeMode, .account)
+        XCTAssertFalse(model.busy)
+        enable.resume()
+        await start.value
+        XCTAssertFalse(model.experimentalRunning)
+        await waitFor { !max.relayEnabled && max.configureCalls.contains([]) }
+        XCTAssertEqual(TwoRouteTelegram.snapshot().offsets, [-1], "the retired start cannot create a poller")
+        if model.experimentalRunning { await model.stopExperimental() }
+    }
+
+    func testModeSwitchRetiresStandardBotStartWhileMAXEnableIsInFlight() async throws {
+        let (model, max) = makeModel(experimentalEnabled: false)
+        var pending: CheckedContinuation<Void, Never>?
+        max.pauseEnabling = { await withCheckedContinuation { pending = $0 } }
+        let start = Task { await model.start() }
+        await waitFor { pending != nil }
+        let enable = try XCTUnwrap(pending)
+
+        model.selectMode(.account)
+        XCTAssertEqual(model.pendingModeSwitch, .account)
+        XCTAssertEqual(model.runtimeMode, .bot)
+        model.confirmModeSwitch()
+        XCTAssertEqual(model.runtimeMode, .account)
+        model.selectMode(.bot)
+        model.receive(["kind": "ready"])
+        enable.resume()
+        await start.value
+        XCTAssertFalse(model.running)
+        XCTAssertFalse(model.busy)
+        await waitFor { !max.relayEnabled && max.configureCalls.count >= 2 }
+        XCTAssertEqual(TwoRouteTelegram.snapshot().offsets, [-1])
+        if model.running { model.stopByUser() }
+    }
+
+    func testRunningExperimentRequiresModeSwitchConfirmation() async {
+        let (model, _) = makeModel()
+        configurePairs(model)
+        await model.startExperimental()
+        XCTAssertTrue(model.experimentalRunning)
+
+        model.selectMode(.account)
+        XCTAssertEqual(model.pendingModeSwitch, .account)
+        XCTAssertEqual(model.runtimeMode, .bot)
+        model.confirmModeSwitch()
+        XCTAssertEqual(model.runtimeMode, .account)
+        XCTAssertFalse(model.experimentalRunning)
+        if model.experimentalRunning { await model.stopExperimental() }
+    }
+
+    func testQueuedBotAutostartCannotSurviveRoundTripModeSwitch() async throws {
+        let (model, _) = makeModel(experimentalEnabled: false)
+        XCTAssertTrue(model.canStart)
+        model.setAutoRelay(true)
+        model.selectMode(.account)
+        model.selectMode(.bot)
+        model.receive(["kind": "ready"])
+        try await Task.sleep(for: .milliseconds(150))
+
+        XCTAssertFalse(model.running)
+        XCTAssertTrue(TwoRouteTelegram.snapshot().offsets.isEmpty)
+        model.stopByUser()
     }
 
     func testBothDirectionsRouteAAndBOutsideChatsIgnoredAndOnePoller() async {
