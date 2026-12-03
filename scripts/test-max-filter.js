@@ -8,7 +8,7 @@ const hostAdapter = `const emitToHost = x => {
         if (window.chrome && window.chrome.webview && window.chrome.webview.postMessage) {
           window.chrome.webview.postMessage(x);
         } else if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.relay) {
-          window.webkit.messageHandlers.relay.postMessage(x);
+          window.webkit.messageHandlers.relay.postMessage(documentGeneration === null ? x : {...x, documentGeneration});
         }
       };
       const post = x => { try { emitToHost(x); } catch (_) {} };`;
@@ -27,6 +27,17 @@ class WS {
 class FakeFormData { append() {} }
 class FakeBlob { constructor() {} }
 const sandbox = {location:{hostname:'web.max.ru'}, URL, AbortController, TextDecoder, TextEncoder, atob: s => Buffer.from(s,'base64').toString('binary'), Blob: FakeBlob, FormData: FakeFormData, fetch: async (_url, options) => ({status:200, text: async () => options && options.headers ? '{"thumbhash":"AA=="}' : '{"photos":{"1":{"token":"PHOTO_TOKEN"}}}'}), window:{WebSocket:WS, webkit:{messageHandlers:{relay:{postMessage:x=>received.push(x)}}}}, setTimeout, clearTimeout};
+for (const webKit of [true, false]) {
+  const events = [];
+  const postMessage = event => events.push(event);
+  const window = webKit
+    ? {WebSocket: WS, webkit: {messageHandlers: {relay: {postMessage}}}}
+    : {WebSocket: WS, chrome: {webview: {postMessage}}};
+  vm.runInNewContext(`{ const bridgeDocumentGeneration = 'current-document'; ${source} }`, {...sandbox, window});
+  assert.equal(window.familyRelay.documentGeneration, 'current-document');
+  assert.equal(events[0].kind, 'debug');
+  assert.equal(events[0].documentGeneration, webKit ? 'current-document' : undefined);
+}
 vm.runInNewContext(source, sandbox);
 const ws = new sandbox.window.WebSocket('wss://api.oneme.ru/websocket');
 ws.addEventListener('message', () => {}); // simulate MAX web client handler

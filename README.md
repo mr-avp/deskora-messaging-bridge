@@ -52,14 +52,21 @@ Connecting people.
 
 ### Сборка из исходников
 
+Для обоих режимов на Apple Silicon используйте `scripts/build-unified.sh`. Нужны Xcode, CMake, Ninja, Git, Perl, Make, Python 3 и curl. Один раз подготовьте кэш закреплённой версии TDLib, затем используйте его повторно.
+
 ```bash
 git clone https://github.com/mr-avp/deskora-messaging-bridge.git
 cd deskora-messaging-bridge
-scripts/build.sh
-open dist/MessagingBridge.app
+build_root="$HOME/.local/share/messaging-bridge-builds"
+mkdir -p "$build_root/deps"
+td_cache="$(mktemp -d "$build_root/deps/telegram-tdlib.XXXXXXXX")"
+experiments/telegram-account/scripts/fetch-tdlib.sh "$td_cache"
+TD_CACHE="$td_cache" scripts/build-unified.sh "$build_root/outputs"
 ```
 
-`scripts/build.sh` делает release-сборку SwiftPM, формирует `dist/MessagingBridge.app` и применяет локальную ad hoc подпись. Для повторной сборки достаточно снова запустить скрипт. Полный набор локальных команд — в [docs/CI.md](docs/CI.md).
+Сборка проверяет SHA-256 исходной библиотеки по манифесту, включает TDLib и кодеки стикеров и подписывает приложение ad hoc. Скрипт печатает `APP_PATH` и `CHECKS_PATH`. Чтобы проверить сборку, выполните `codesign --verify --deep --strict` с путём из `APP_PATH`, затем из каталога сборки выполните `shasum -a 256 -c artifacts.sha256`. Для запуска откройте приложение по пути `APP_PATH`.
+
+`scripts/build.sh` собирает `dist/MessagingBridge.app` для режима Bot API. Аккаунтному режиму нужна объединённая сборка с TDLib. Команды для тестов и CI описаны в [docs/CI.md](docs/CI.md).
 
 ### Аккаунтный режим: нужен собственный `api_id` и `api_hash`
 

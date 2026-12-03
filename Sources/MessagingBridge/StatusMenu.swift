@@ -203,7 +203,7 @@ final class BridgeStatusMenu: NSObject, NSMenuDelegate {
     }
 
     @objc func start() {
-        Task {
+        model.enqueueStart { [self] in
             guard BridgeMenuPresentation(model: model).canStart else { return }
             if model.runtimeMode == .account { await model.account.start() }
             else { await model.start() }
@@ -218,7 +218,7 @@ final class BridgeStatusMenu: NSObject, NSMenuDelegate {
     }
 
     @objc func restart() {
-        Task {
+        model.enqueueStart { [self] in
             guard BridgeMenuPresentation(model: model).canRestart else { return }
             if model.runtimeMode == .account { await model.account.restart() }
             else { await model.restartBotBridge() }

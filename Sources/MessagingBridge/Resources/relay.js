@@ -1,10 +1,11 @@
 (() => {
       if (location.hostname !== 'web.max.ru') return;
+      const documentGeneration = typeof bridgeDocumentGeneration === 'undefined' ? null : bridgeDocumentGeneration;
       const emitToHost = x => {
         if (window.chrome && window.chrome.webview && window.chrome.webview.postMessage) {
           window.chrome.webview.postMessage(x);
         } else if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.relay) {
-          window.webkit.messageHandlers.relay.postMessage(x);
+          window.webkit.messageHandlers.relay.postMessage(documentGeneration === null ? x : {...x, documentGeneration});
         }
       };
       const post = x => { try { emitToHost(x); } catch (_) {} };
@@ -329,6 +330,7 @@
         state.chats = [];
         state.enabled = enabled;
         state.since = Date.now() - 3000;
+        return true;
       };
       // Opt-in two-route prototype: one MAX session listens to both validated
       // chats; no navigation is forced. An empty list is used only to disable.
@@ -390,6 +392,7 @@
         mediaStage('voiceIDRangeArmed');
         return true;
       };
+      state.documentGeneration = documentGeneration;
       window.familyRelay = state;
       post({kind:'debug', stage:'start', host: location.hostname});
 

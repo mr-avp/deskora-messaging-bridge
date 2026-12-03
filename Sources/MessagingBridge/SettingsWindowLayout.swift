@@ -68,6 +68,14 @@ struct SettingsWindowContent<MenuContent: View, PanelContent: View>: View {
     }
 }
 
+struct NarrowTabBounds<Item: Hashable>: PreferenceKey {
+    static var defaultValue: [Item: Anchor<CGRect>] { [:] }
+
+    static func reduce(value: inout [Item: Anchor<CGRect>], nextValue: () -> [Item: Anchor<CGRect>]) {
+        value.merge(nextValue(), uniquingKeysWith: { _, latest in latest })
+    }
+}
+
 /// A tab switcher sized for the fixed 400pt menu pane.
 ///
 /// Unlike a segmented `Picker`, every entry shares the available width and
@@ -96,11 +104,11 @@ struct NarrowTabBar<Item: Hashable>: View {
                         .lineLimit(1)
                         .truncationMode(.tail)
                         .frame(maxWidth: .infinity)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 7)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .padding(.horizontal, 6)
-                .padding(.vertical, 7)
-                .frame(maxWidth: .infinity)
                 .background(
                     RoundedRectangle(cornerRadius: 6)
                         .fill(selection == entry.item
@@ -109,6 +117,7 @@ struct NarrowTabBar<Item: Hashable>: View {
                 )
                 .accessibilityLabel(entry.fullTitle)
                 .accessibilityAddTraits(selection == entry.item ? [.isSelected] : [])
+                .anchorPreference(key: NarrowTabBounds<Item>.self, value: .bounds) { [entry.item: $0] }
             }
         }
         .padding(.horizontal, 12)

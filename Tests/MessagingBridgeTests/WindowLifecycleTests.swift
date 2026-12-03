@@ -97,12 +97,15 @@ final class WindowLifecycleTests: XCTestCase {
         let delegate = makeDelegate()
         delegate.showWindow()
         let window = delegate.settingsWindow!
-        let baseline = NSApp.windows.filter { $0.title == settingsWindowTitle }.count
+        func settingsWindows() -> Set<ObjectIdentifier> {
+            Set(NSApp.windows.filter { $0.identifier == settingsWindowIdentifier }.map(ObjectIdentifier.init))
+        }
+        let baseline = settingsWindows()
+        XCTAssertTrue(baseline.contains(ObjectIdentifier(window)))
 
         for _ in 0..<6 { delegate.toggleWindow() }
 
-        let matching = NSApp.windows.filter { $0.title.contains("Мост сообщений") }
-        XCTAssertEqual(matching.count, baseline, "repeated toggles must keep the same number of windows")
+        XCTAssertEqual(settingsWindows(), baseline, "repeated toggles must keep the same settings windows")
         XCTAssertTrue(delegate.settingsWindow === window)
     }
 

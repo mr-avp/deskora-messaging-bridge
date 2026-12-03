@@ -22,6 +22,7 @@ private let trayIcon = loadTrayIcon()
 
 var settingsWindowTitle: String { L10n.text("messaging_bridge") }
 let settingsWindowFrameName = "MessagingBridgeSettingsWindow"
+let settingsWindowIdentifier = NSUserInterfaceItemIdentifier(settingsWindowFrameName)
 
 enum BridgeWindowDestination: Hashable {
     case settings, journal, connections, pairs, help
@@ -65,16 +66,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         statusItem.button?.setAccessibilityLabel(L10n.text("messaging_bridge"))
         self.statusItem = statusItem
 
+        model.maxPanelVisibilityRequest = { [weak self] visible in
+            self?.setMaxPanelVisible(visible, userInitiated: false)
+        }
         if model.accountEnabled {
-            model.maxPanelVisibilityRequest = { [weak self] visible in
-                self?.setMaxPanelVisible(visible, userInitiated: false)
-            }
             model.openMAXForAccount()
             model.account.restoreTelegramOnLaunch()
         } else {
             model.eventLog.record(.appStart)
             model.openMAX()
-            Task {
+            model.enqueueStart {
                 await model.restoreTelegramOnLaunch()
                 model.applyStartupSettings()
             }
@@ -217,6 +218,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             backing: .buffered,
             defer: false
         )
+        window.identifier = settingsWindowIdentifier
         window.title = settingsWindowTitle
         window.isReleasedWhenClosed = false
         window.delegate = self
@@ -506,12 +508,12 @@ private struct MainWindowView: View {
             }
 
             HStack(spacing: 8) {
-                Button(L10n.text("start")) { Task { await model.start() } }
+                Button(L10n.text("start")) { model.enqueueStart { await model.start() } }
                     .buttonStyle(.borderedProminent)
                     .disabled(model.canStopBotBridge || !model.canStart)
                 Button(L10n.text("stop")) { model.stopByUser() }
                     .disabled(!model.canStopBotBridge)
-                Button(L10n.text("restart")) { Task { await model.restartBotBridge() } }
+                Button(L10n.text("restart")) { model.enqueueStart { await model.restartBotBridge() } }
                     .disabled(!model.canRestartBotBridge)
             }
             HStack(spacing: 8) {
@@ -627,7 +629,7 @@ private struct MainWindowView: View {
             HStack {
                 Button(model.experimentalRunning ? L10n.text("stop_experiment") : L10n.text("start_experiment")) {
                     if model.experimentalRunning { model.stopExperimentalByUser() }
-                    else { Task { await model.startExperimental() } }
+                    else { model.enqueueStart { await model.startExperimental() } }
                 }
                 .buttonStyle(.borderedProminent)
                 .disabled(model.experimentalRunning ? false : !model.experimentalCanStart)
@@ -720,12 +722,12 @@ private struct MainWindowView: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
             HStack(spacing: 8) {
-                Button(L10n.text("start")) { Task { await account.start() } }
+                Button(L10n.text("start")) { model.enqueueStart { await account.start() } }
                     .buttonStyle(.borderedProminent)
                     .disabled(account.canStop || !account.canStart)
                 Button(L10n.text("stop")) { account.stopByUser() }
                     .disabled(!account.canStop)
-                Button(L10n.text("restart")) { Task { await account.restart() } }
+                Button(L10n.text("restart")) { model.enqueueStart { await account.restart() } }
                     .disabled(!account.canRestart)
             }
             if !account.canStop, !account.transitioning, let reason = account.startBlockedReason {

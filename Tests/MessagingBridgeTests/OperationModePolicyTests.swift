@@ -1,3 +1,4 @@
+import WebKit
 import XCTest
 @testable import MessagingBridge
 
@@ -14,10 +15,10 @@ final class OperationModePolicyTests: XCTestCase {
         super.tearDown()
     }
 
-    private func makeModel() -> Model {
+    private func makeModel(max: MaxWeb? = nil) -> Model {
         Model(defaults: defaults,
               eventLog: EventLog(fileURL: directory.appendingPathComponent("events.jsonl")),
-              accountJournal: AccountTwoRoutesJournal(fileURL: directory.appendingPathComponent("account.jsonl")))
+              max: max, accountJournal: AccountTwoRoutesJournal(fileURL: directory.appendingPathComponent("account.jsonl")))
     }
 
     func testInterfaceLanguageIsRememberedByNextModel() {
@@ -140,7 +141,6 @@ final class OperationModePolicyTests: XCTestCase {
     }
 
     func testSwitchFromBotToAccountFlipsTheAccountGateOn() {
-        let model = makeModel()
         AccountTwoRoutes.setMode(.bot, defaults: defaults)
         let bot = makeModel()
         XCTAssertFalse(bot.accountEnabled)
@@ -154,18 +154,64 @@ final class OperationModePolicyTests: XCTestCase {
     func testDataRetentionAcrossModeSwitches() throws {
         let pairs = [AccountPair(maxID: "-2002", tgID: "-1002", maxTitle: "Second", tgTitle: "Two")]
         let pairsData = try JSONEncoder().encode(pairs)
-        let botData = try JSONEncoder().encode([BridgeConnection(maxID: "-3", tgID: "-4", title: "Bot")])
+        let saved = BridgeConnection(maxID: "-3", tgID: "-4", title: "MAX ↔ TG", maxTitle: "MAX", tgTitle: "TG")
+        let botKey = "messaging-bridge.connections"
+        let botData = try JSONEncoder().encode([saved])
         defaults.set(pairsData, forKey: AccountTwoRoutes.pairsKey)
-        defaults.set(botData, forKey: "messaging-bridge.connections")
+        defaults.set(botData, forKey: botKey)
+        defaults.set(true, forKey: "messaging-bridge.auto-open-chat")
 
         let model = makeModel()
-        model.bridgeRunningOverride = { _ in false }
+        XCTAssertEqual(model.runtimeMode, .account)
         model.selectMode(.bot)
-        model.selectMode(.account)
+        XCTAssertEqual(model.connections, [saved])
+        XCTAssertEqual(model.connectionID, saved.id)
+        XCTAssertEqual(model.max.desiredChatID, saved.maxID)
+        XCTAssertEqual(BridgeMenuPresentation(model: model).pairs.count, 1)
+        XCTAssertEqual(defaults.data(forKey: botKey), botData)
 
-        XCTAssertEqual(defaults.data(forKey: AccountTwoRoutes.pairsKey), pairsData)
-        XCTAssertEqual(defaults.data(forKey: "messaging-bridge.connections"), botData)
+        model.maxGroups.append(Group(id: "-5", title: "New MAX"))
+        model.tgGroups.append(Group(id: "-6", title: "New TG"))
+        model.maxID = "-5"
+        model.tgID = "-6"
+        model.saveConnection()
+        let updatedData = try XCTUnwrap(defaults.data(forKey: botKey))
+        let updated = try JSONDecoder().decode([BridgeConnection].self, from: updatedData)
+        XCTAssertEqual(updated.count, 2)
+        XCTAssertEqual(updated.first, saved)
+        model.selectMode(.account)
+        XCTAssertNil(model.max.desiredChatID)
         XCTAssertEqual(model.account.pairs, pairs)
+        XCTAssertEqual(defaults.data(forKey: AccountTwoRoutes.pairsKey), pairsData)
+        model.selectMode(.bot)
+        XCTAssertEqual(model.connections, updated)
+        XCTAssertEqual(defaults.data(forKey: botKey), updatedData)
+    }
+
+    func testExistingMAXViewAndStoreUseCurrentModesDocumentScript() {
+        AccountTwoRoutes.setMode(.bot, defaults: defaults)
+        let max = ModeTestWeb()
+        let model = makeModel(max: max)
+        let view = model.max.view
+        let store = view.configuration.websiteDataStore
+        let controller = view.configuration.userContentController
+        func assertDiscovery(_ enabled: Bool, file: StaticString = #filePath, line: UInt = #line) {
+            XCTAssertTrue(model.max.view === view, file: file, line: line)
+            XCTAssertTrue(model.max.view.configuration.websiteDataStore === store, file: file, line: line)
+            XCTAssertEqual(controller.userScripts.count, 1, file: file, line: line)
+            XCTAssertEqual(controller.userScripts.first?.source.contains("const bridgeAccountGroupDiscovery = true;"),
+                           enabled, file: file, line: line)
+        }
+
+        assertDiscovery(false)
+        max.autoLoad()
+        XCTAssertEqual(max.loads, 1)
+        model.selectMode(.account)
+        assertDiscovery(true)
+        XCTAssertEqual(max.loads, 2)
+        model.selectMode(.bot)
+        assertDiscovery(false)
+        XCTAssertEqual(max.loads, 3)
     }
 
     func testUnrecognisedPersistedModeRetainsHistoricalBotFallback() {
@@ -173,4 +219,12 @@ final class OperationModePolicyTests: XCTestCase {
         XCTAssertEqual(makeModel().runtimeMode, .bot)
         XCTAssertEqual(defaults.string(forKey: AccountTwoRoutes.modeKey), "nonsense")
     }
+}
+
+@MainActor
+private final class ModeTestWeb: MaxWeb {
+    private let store = WKWebsiteDataStore.nonPersistent()
+    override var websiteDataStore: WKWebsiteDataStore { store }
+    private(set) var loads = 0
+    override func load() { loads += 1 }
 }

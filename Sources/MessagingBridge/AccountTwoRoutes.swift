@@ -290,6 +290,10 @@ final class AccountTwoRouteBridge: ObservableObject {
     }
 
     var canStop: Bool { running || wantsRunning || launchStartPending || restartPending }
+    var isStarting: Bool {
+        pendingGroupStart != nil || (transitioning && run != nil) || launchStart == .starting || restartPending
+    }
+
     var canRestart: Bool {
         (running || wantsRunning) && !restartPending && !transitioning &&
             pendingGroupStart == nil && unmetStartPrerequisite == nil
@@ -1370,7 +1374,7 @@ final class AccountTwoRouteBridge: ObservableObject {
     }
 
     private func start(fromRecovery: Bool, fromLaunch: Bool = false) async {
-        guard !running, !transitioning, pendingGroupStart == nil, !shuttingDown else { return }
+        guard enabled, !Task.isCancelled, !running, !transitioning, pendingGroupStart == nil, !shuttingDown else { return }
         if !fromRecovery {
             // A fresh manual action supersedes any pending retry, then records
             // a new desire. A recovery re-arm must not change the desire.

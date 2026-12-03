@@ -43,7 +43,19 @@ enum MaxNavigationFailure: String {
     static let endpoint = URL(string: "https://web.max.ru")!
     var onMessage: (([String: Any]) -> Void)?
     var onContentProcessTerminated: (() -> Void)?
-    var accountGroupDiscovery = false
+    var accountGroupDiscovery = false {
+        didSet {
+            guard oldValue != accountGroupDiscovery else { return }
+            cancelAccountGroupDiscovery()
+            documentGeneration = UUID().uuidString
+            if let controller = relayController { installRelayScript(in: controller) }
+            // A document-start script can only change on a new document.
+            // Keep the existing WKWebView and its authenticated data store.
+            if didAutoLoad { load() }
+        }
+    }
+    private var documentGeneration = UUID().uuidString
+    private weak var relayController: WKUserContentController?
     weak var audioObservation: MaxAudioObservation?
     weak var groupObservation: MaxGroupObservation?
     var websiteDataStore: WKWebsiteDataStore { .default() }
@@ -51,18 +63,28 @@ enum MaxNavigationFailure: String {
         let config = WKWebViewConfiguration()
         config.websiteDataStore = websiteDataStore
         config.userContentController.add(self, name: "relay")
-        let observingAudio = audioObservation != nil
-        let observingGroups = groupObservation != nil
-        let observing = observingAudio || observingGroups
-        let source = observingAudio ? "{ const bridgeObserveMaxAudio = true; \(Self.script) }"
-            : (observingGroups ? Self.groupObservationScript
-               : accountGroupDiscovery ? "{ const bridgeAccountGroupDiscovery = true; \(Self.script) }" : Self.script)
-        config.userContentController.addUserScript(WKUserScript(source: source, injectionTime: .atDocumentStart, forMainFrameOnly: true))
+        relayController = config.userContentController
+        installRelayScript(in: config.userContentController)
+        let observing = audioObservation != nil || groupObservation != nil
         let web = WKWebView(frame: .zero, configuration: config)
         web.navigationDelegate = self
         if #available(macOS 13.3, *), !observing { web.isInspectable = true }
         return web
     }()
+    private func installRelayScript(in controller: WKUserContentController) {
+        let source: String
+        if audioObservation != nil {
+            source = "{ const bridgeObserveMaxAudio = true; \(Self.script) }"
+        } else if groupObservation != nil {
+            source = Self.groupObservationScript
+        } else {
+            let discovery = accountGroupDiscovery ? "const bridgeAccountGroupDiscovery = true; " : ""
+            source = "{ \(discovery)const bridgeDocumentGeneration = '\(documentGeneration)'; \(Self.script) }"
+        }
+        controller.removeAllUserScripts()
+        controller.addUserScript(WKUserScript(source: source, injectionTime: .atDocumentStart, forMainFrameOnly: true))
+    }
+
     private var didAutoLoad = false
     private var currentNavigation: WKNavigation?
     private weak var terminatedNavigation: WKNavigation?
@@ -122,6 +144,7 @@ enum MaxNavigationFailure: String {
             if message.frameInfo.securityOrigin.protocol == "https" { groupObservation.receive(body) }
             return
         }
+        guard body["documentGeneration"] as? String == documentGeneration else { return }
         onMessage?(body)
     }
     func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction, decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
@@ -152,7 +175,9 @@ enum MaxNavigationFailure: String {
         guard !accountGroupDiscovery, audioObservation == nil, groupObservation == nil else { return }
         Task { @MainActor in
             let js = "JSON.stringify({title: document.title || '', textLen: (document.body && document.body.innerText ? document.body.innerText.length : 0), host: location.hostname || '', visibility: document.visibilityState || '', ws: (window.familyRelay && window.familyRelay.wsCount) || 0, ready: (window.familyRelay && window.familyRelay.loggedIn) || false})"
+            let generation = documentGeneration
             if let raw = try? await webView.evaluateJavaScript(js) as? String,
+               generation == documentGeneration, !accountGroupDiscovery,
                let data = raw.data(using: .utf8),
                let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
                 onMessage?(["kind": "debug", "stage": "finish", "title": obj["title"] ?? "", "textLen": obj["textLen"] ?? 0, "host": obj["host"] ?? "", "visibility": obj["visibility"] ?? "", "ws": obj["ws"] ?? 0, "ready": obj["ready"] ?? false])
@@ -175,7 +200,7 @@ enum MaxNavigationFailure: String {
             if let currentNavigation { terminatedNavigation = currentNavigation }
         }
         currentNavigation = nil
-        if let onContentProcessTerminated {
+        if accountGroupDiscovery, let onContentProcessTerminated {
             onContentProcessTerminated()
         } else {
             reportNavigation("fail", failure: .processTerminated)
@@ -187,15 +212,33 @@ enum MaxNavigationFailure: String {
         if let failure { event["category"] = failure.rawValue }
         onMessage?(event)
     }
+    private func configureRelay(_ command: String, arguments: [String: Any], account: Bool) async throws {
+        guard accountGroupDiscovery == account else { throw CancellationError() }
+        guard relayController != nil else { throw RelayError.configuration }
+        var arguments = arguments
+        arguments["generation"] = documentGeneration
+        let accepted = try await view.callAsyncJavaScript(
+            """
+            const relay = window.familyRelay;
+            if (relay?.documentGeneration !== generation) return false;
+            return \(command);
+            """,
+            arguments: arguments, in: nil, contentWorld: .page
+        )
+        guard accepted as? Bool == true else { throw RelayError.configuration }
+    }
+
     func configure(chat: String, enabled: Bool) async throws {
-        _ = try await view.callAsyncJavaScript("window.familyRelay.configure(chat, enabled);", arguments: ["chat": chat, "enabled": enabled], in: nil, contentWorld: .page)
+        try await configureRelay("relay.configure(chat, enabled)", arguments: ["chat": chat, "enabled": enabled],
+                                 account: false)
     }
-    /// Opt-in two-route prototype only. Arms one MAX session for both validated
-    /// chats without any navigation; the ordinary single-route configure call
-    /// above is unchanged. An empty list disables the relay.
+
+    /// Arms both validated chats on the existing MAX session.
     func configure(chats: [String], enabled: Bool) async throws {
-        _ = try await view.callAsyncJavaScript("window.familyRelay.configureChats(chats, enabled);", arguments: ["chats": chats, "enabled": enabled], in: nil, contentWorld: .page)
+        try await configureRelay("relay.configureChats(chats, enabled)", arguments: ["chats": chats, "enabled": enabled],
+                                 account: false)
     }
+
     nonisolated static func validatedAccountChatID(_ raw: String) -> Bool {
         guard validatedChatID(raw) != nil, let value = Int64(raw) else { return false }
         return value != 0 && (-9_007_199_254_740_991...9_007_199_254_740_991).contains(value)
@@ -203,12 +246,9 @@ enum MaxNavigationFailure: String {
     }
 
     func configureAccount(chats: [String], run: UUID?) async throws {
-        let accepted = try await view.callAsyncJavaScript(
-            "return window.familyRelay.configureAccount(chats, run);",
-            arguments: ["chats": chats, "run": run?.uuidString as Any? ?? NSNull()],
-            in: nil, contentWorld: .page
-        )
-        guard accepted as? Bool == true else { throw RelayError.configuration }
+        try await configureRelay("relay.configureAccount(chats, run)",
+                                 arguments: ["chats": chats, "run": run?.uuidString as Any? ?? NSNull()],
+                                 account: true)
     }
 
     func sendAccount(chat: String, text: String, run: UUID) async throws {
@@ -368,11 +408,12 @@ enum MaxNavigationFailure: String {
     static let script = #"""
     (() => {
       if (location.hostname !== 'web.max.ru') return;
+      const documentGeneration = typeof bridgeDocumentGeneration === 'undefined' ? null : bridgeDocumentGeneration;
       const emitToHost = x => {
         if (window.chrome && window.chrome.webview && window.chrome.webview.postMessage) {
           window.chrome.webview.postMessage(x);
         } else if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.relay) {
-          window.webkit.messageHandlers.relay.postMessage(x);
+          window.webkit.messageHandlers.relay.postMessage(documentGeneration === null ? x : {...x, documentGeneration});
         }
       };
       const post = x => { try { emitToHost(x); } catch (_) {} };
@@ -697,6 +738,7 @@ enum MaxNavigationFailure: String {
         state.chats = [];
         state.enabled = enabled;
         state.since = Date.now() - 3000;
+        return true;
       };
       // Opt-in two-route prototype: one MAX session listens to both validated
       // chats; no navigation is forced. An empty list is used only to disable.
@@ -758,6 +800,7 @@ enum MaxNavigationFailure: String {
         mediaStage('voiceIDRangeArmed');
         return true;
       };
+      state.documentGeneration = documentGeneration;
       window.familyRelay = state;
       post({kind:'debug', stage:'start', host: location.hostname});
 
