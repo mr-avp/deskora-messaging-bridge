@@ -26,7 +26,7 @@ class WS {
 }
 class FakeFormData { append() {} }
 class FakeBlob { constructor() {} }
-const sandbox = {location:{hostname:'web.max.ru'}, URL, AbortController, TextDecoder, TextEncoder, atob: s => Buffer.from(s,'base64').toString('binary'), Blob: FakeBlob, FormData: FakeFormData, fetch: async (_url, options) => ({status:200, text: async () => options && options.headers ? '{"thumbhash":"AA=="}' : '{"photos":{"1":{"token":"PHOTO_TOKEN"}}}'}), window:{WebSocket:WS, webkit:{messageHandlers:{relay:{postMessage:x=>received.push(x)}}}}, setTimeout, clearTimeout};
+const sandbox = {location:{hostname:'web.max.ru'}, URL, AbortController, TextDecoder, TextEncoder, atob: s => Buffer.from(s,'base64').toString('binary'), Blob: FakeBlob, FormData: FakeFormData, fetch: async (_url, options) => ({status:200, headers: {get: () => null}, text: async () => options && options.headers ? '{"thumbhash":"AA=="}' : '{"photos":{"1":{"token":"PHOTO_TOKEN"}}}'}), window:{WebSocket:WS, webkit:{messageHandlers:{relay:{postMessage:x=>received.push(x)}}}}, setTimeout, clearTimeout};
 for (const webKit of [true, false]) {
   const events = [];
   const postMessage = event => events.push(event);
@@ -142,7 +142,7 @@ async function testVoiceIDRange() {
     const window = {WebSocket:WS, webkit:{messageHandlers:{relay:{postMessage:x=>events.push(x)}}}};
     vm.runInNewContext(source, {
       ...sandbox, window, performance:{now:() => now},
-      fetch: async url => url.endsWith('/voice') ? voiceResponse : videoResponse,
+      fetch: async url => url.endsWith('/voice') ? voiceResponse : {...videoResponse, headers: {get: () => null}},
       setTimeout: fn => { const id = Symbol(); timers.set(id, fn); return id; },
       clearTimeout: id => timers.delete(id)
     });
@@ -245,6 +245,8 @@ async function testVoiceIDRange() {
   const video = expired.send('video');
   expired.ack(expired.last().seq, maxSafe + 1n, 'video');
   await tick();
+  expired.emit(0, 0, 136, {videoId: maxSafe + 1n});
+  await tick();
   const videoSend = expired.last();
   assert.equal(videoSend.payload.message.attaches[0]._type, 'VIDEO');
   expired.emit(1, videoSend.seq, 64, {});
@@ -304,6 +306,41 @@ async function testVoiceIDRange() {
   await new Promise(r => setTimeout(r, 0));
   assert.equal(relayReceived().length,ignoredCount,'non-media attaches must be ignored');
 
+  // A forwarded channel post can keep its payload in link.message (FORWARD)
+  // while the outer message carries only the origin. The connected chat and
+  // the outer message ID still drive the pair allowlist and dedupe.
+  const beforeForwardText = relayReceived().length;
+  const forwardedText = message('-100','',2000,{link:{type:'FORWARD',chatId:-200,chatName:'Канал',message:{id:701,text:'пост из канала'}}});
+  forwardedText();
+  await new Promise(r => setTimeout(r, 0));
+  assert.equal(relayReceived().length, beforeForwardText + 1, 'forwarded text must be relayed');
+  assert.equal(relayReceived().at(-1).chat, '-100');
+  assert.equal(relayReceived().at(-1).text, 'пост из канала');
+  assert.equal(relayReceived().at(-1).sender, 'Анна', 'the outer sender stays the author');
+  forwardedText();
+  await new Promise(r => setTimeout(r, 0));
+  assert.equal(relayReceived().length, beforeForwardText + 1, 'forwarded message deduped by outer chat/id');
+
+  const beforeForwardMedia = relayReceived().length;
+  message('-100','',2000,{link:{type:'FORWARD',chatId:-200,message:{id:702,text:'подпись из канала',attaches:[{_type:'PHOTO',baseUrl:photoURL}]}}})();
+  await new Promise(r => setTimeout(r, 0));
+  assert.equal(relayReceived().length, beforeForwardMedia + 1, 'forwarded caption/media must be relayed');
+  assert.equal(relayReceived().at(-1).text, 'подпись из канала');
+  assert.equal(JSON.stringify(relayReceived().at(-1).media), JSON.stringify([{kind:'photo',url:photoURL}]));
+
+  const beforeForwardFile = relayReceived().length;
+  message('-100','',2000,{link:{type:'FORWARD',chatId:-200,message:{id:703,attaches:[{_type:'FILE',fileId:91,name:'doc.pdf',mimeType:'application/pdf'}]}}})();
+  await new Promise(r => setTimeout(r, 0));
+  const forwardFileRequest = sentOf(88).at(-1);
+  assert.ok(forwardFileRequest, 'forwarded file must resolve by id');
+  assert.equal(String(forwardFileRequest.payload.chatId), '-200', 'file lookup uses the origin chat');
+  assert.equal(String(forwardFileRequest.payload.messageId), '703', 'file lookup uses the origin message id');
+  emit(1, forwardFileRequest.seq, 88, {url:'https://media.example/forwarded.pdf'});
+  await new Promise(r => setTimeout(r, 0));
+  assert.equal(relayReceived().length, beforeForwardFile + 1);
+  assert.equal(JSON.stringify(relayReceived().at(-1).media),
+    JSON.stringify([{kind:'file',url:'https://media.example/forwarded.pdf',name:'doc.pdf',mime:'application/pdf'}]));
+
   message('-100','видео',2000,{attaches:[{_type:'VIDEO',videoId:18162518875937,token:'tok'}]})();
   const videoRequest = sentOf(83).at(-1);
   assert.ok(videoRequest,'video source request was not sent');
@@ -356,6 +393,8 @@ async function testVoiceIDRange() {
   assert.ok(videoURLRequest,'video upload URL request was not sent');
   emit(1,videoURLRequest.seq,82,{info:[{url:'https://upload.example/video',videoId:42,token:'VIDEO_TOKEN'}]});
   await new Promise(r => setTimeout(r, 0));
+  emit(0,0,136,{videoId:42});
+  await new Promise(setImmediate);
   const videoSend = sentOf(64).at(-1);
   assert.equal(videoSend.payload.message.attaches[0]._type,'VIDEO');
   assert.equal(String(videoSend.payload.message.attaches[0].videoId),'42');
@@ -365,7 +404,7 @@ async function testVoiceIDRange() {
   const mediaStages = (from, to) => received.slice(from, to)
     .filter(x => x.kind === 'debug' && x.stage === 'media').map(x => x.code);
   assert.deepEqual(mediaStages(stageStart, received.length),
-    ['uploadRegistered','uploaded','attachBuilt','sendAccepted'],
+    ['uploadRegistered','uploaded','videoProcessingConfirmed','attachBuilt','sendAccepted'],
     'video_note/VIDEO upload must report each boundary with fixed codes');
 
   const failStart = received.length;
@@ -374,7 +413,7 @@ async function testVoiceIDRange() {
   const failingUpload = relay.sendMedia('-100','video',Buffer.from('bad').toString('base64'),'','clip.mp4');
   const badAck = sentOf(82).at(-1);
   emit(1,badAck.seq,82,{info:[{url:'https://upload.example/bad',videoId:43,token:'BAD'}]});
-  await assert.rejects(failingUpload, /upload 500/);
+  await assert.rejects(failingUpload, /video upload failed/);
   sandbox.fetch = originalFetch;
   assert.deepEqual(mediaStages(failStart, received.length),
     ['uploadRegistered','uploadFailed'],
@@ -716,6 +755,8 @@ async function testVoiceIDRange() {
   const codeReg = sentOf(82).at(-1);
   emit(1,codeReg.seq,82,{info:[{url:'https://upload.example/r1',videoId:82,token:'R1'}]});
   await new Promise(r => setTimeout(r, 0));
+  emit(0,0,136,{videoId:82});
+  await new Promise(setImmediate);
   emit(3,sentOf(64).at(-1).seq,64,{error_code:12345});
   await assert.rejects(codeReject,/rejected/);
   assert.ok(noteStages(rejectedWithCodeStart, received.length).includes('sendRejectedWithCode'),
@@ -727,6 +768,8 @@ async function testVoiceIDRange() {
   const stringReg = sentOf(82).at(-1);
   emit(1,stringReg.seq,82,{info:[{url:'https://upload.example/r2',videoId:83,token:'R2'}]});
   await new Promise(r => setTimeout(r, 0));
+  emit(0,0,136,{videoId:83});
+  await new Promise(setImmediate);
   emit(1,sentOf(64).at(-1).seq,64,{error:'SENSITIVE_SERVER_TEXT'});
   await assert.rejects(stringReject,/rejected/);
   assert.ok(noteStages(rejectedWithStringStart, received.length).includes('sendRejectedWithError'),
@@ -738,6 +781,8 @@ async function testVoiceIDRange() {
   const noDetailReg = sentOf(82).at(-1);
   emit(1,noDetailReg.seq,82,{info:[{url:'https://upload.example/r3',videoId:84,token:'R3'}]});
   await new Promise(r => setTimeout(r, 0));
+  emit(0,0,136,{videoId:84});
+  await new Promise(setImmediate);
   emit(3,sentOf(64).at(-1).seq,64,{});
   await assert.rejects(noDetailReject,/rejected/);
   assert.ok(noteStages(rejectedNoDetailStart, received.length).includes('sendRejectedNoDetail'),

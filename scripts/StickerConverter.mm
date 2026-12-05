@@ -197,7 +197,7 @@ bool vectorLayers(id layers) {
     return true;
 }
 
-bool renderTGS(NSData *bytes, NSURL *output) {
+bool renderTGS(NSData *bytes, NSURL *output, bool &unsupported) {
     NSData *json = inflateTGS(bytes);
     if (!json) return false;
     id object = [NSJSONSerialization JSONObjectWithData:json options:0 error:nil];
@@ -205,12 +205,12 @@ bool renderTGS(NSData *bytes, NSURL *output) {
     NSDictionary *root = object;
     int nodes = 0;
     if (!boundedVectorJSON(root, 0, nodes) || !vectorLayers(root[@"layers"]) || root[@"fonts"] || root[@"chars"])
-        return false;
+        { unsupported = true; return false; }
     id assets = root[@"assets"];
     if (assets && ![assets isKindOfClass:NSArray.class]) return false;
     for (id asset in assets) {
         if (![asset isKindOfClass:NSDictionary.class] || asset[@"p"] || asset[@"u"] || asset[@"e"] ||
-            !vectorLayers(asset[@"layers"])) return false;
+            !vectorLayers(asset[@"layers"])) { unsupported = true; return false; }
     }
     for (NSString *key in @[@"w", @"h", @"ip", @"op", @"fr"]) {
         if (![root[key] isKindOfClass:NSNumber.class]) return false;
@@ -226,8 +226,12 @@ bool renderTGS(NSData *bytes, NSURL *output) {
     if (!animation) return false;
     // rlottie includes the out-point in totalFrame(). Lottie displays [ip, op).
     const auto frames = static_cast<size_t>(std::ceil(end - start));
-    const double rate = animation->frameRate();
-    if (!frames || frames > maxFrames || frames > animation->totalFrame() || rate != fps) return false;
+    const double decodedRate = animation->frameRate();
+    // rlottie stores the JSON double as float. Exact double equality rejects
+    // valid fractional rates (e.g. 29.97); accept only that precise narrowing.
+    if (!frames || frames > maxFrames || frames > animation->totalFrame() ||
+        !std::isfinite(decodedRate) || decodedRate != static_cast<double>(static_cast<float>(fps))) return false;
+    const double rate = fps; // Preserve source timing rather than accumulating float error.
     const double scale = std::min(1.0, gifDimension / std::max(width, height));
     const size_t w = std::max(1LL, std::llround(width * scale)), h = std::max(1LL, std::llround(height * scale));
     const size_t stride = rate > 30 ? 2 : 1;
@@ -247,13 +251,15 @@ bool renderTGS(NSData *bytes, NSURL *output) {
     return gif.save(output);
 }
 
+// High-detail VP9 stickers can exceed the 2 MiB GIF cap at 256px. Bound
+// WebM raster size before palette expansion; retain timing and alpha.
 void renderWebM(const char *ffmpeg, const char *input, const char *output) {
     const char *args[] = {
         ffmpeg, "-nostdin", "-v", "error", "-xerror", "-max_alloc", "33554432",
         "-filter_complex_threads", "1", "-threads", "1", "-max_pixels", "262144",
         "-protocol_whitelist", "file", "-f", "matroska", "-c:v", "libvpx-vp9", "-i", input,
         "-filter_complex", "[0:v:0]setpts=PTS-STARTPTS,trim=duration=3,fps=30,"
-        "scale=w='min(256,iw)':h='min(256,ih)':force_original_aspect_ratio=decrease,format=rgba,"
+        "scale=w='min(128,iw)':h='min(128,ih)':force_original_aspect_ratio=decrease,format=rgba,"
         "split[a][b];[a]palettegen=stats_mode=single[p];[b][p]paletteuse=new=1:alpha_threshold=128[out]",
         "-map", "[out]", "-map_metadata", "-1", "-an", "-sn", "-dn", "-t", "3", "-frames:v", "90",
         "-threads", "1", "-c:v", "gif", "-loop", "0", "-f", "gif", "-n", output, nullptr
@@ -277,7 +283,11 @@ int main(int argc, char **argv) {
             return 1;
         }
         if (std::strcmp(argv[1], "webp") == 0) return renderWebP(bytes, output) ? 0 : 1;
-        if (std::strcmp(argv[1], "tgs") == 0) return renderTGS(bytes, output) ? 0 : 1;
+        if (std::strcmp(argv[1], "tgs") == 0) {
+            bool unsupported = false;
+            const bool rendered = renderTGS(bytes, output, unsupported);
+            return rendered ? 0 : (unsupported ? 2 : 1);
+        }
         return 1;
     }
 }

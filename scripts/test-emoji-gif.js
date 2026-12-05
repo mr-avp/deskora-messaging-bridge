@@ -195,9 +195,9 @@ const emojiCases = [
     else if (opcode === 82) emit(1, request.seq, 82, {info: [{url: 'https://upload.example/video', videoId: 42, token: 'VIDEO_TOKEN'}]});
     else emit(1, request.seq, 87, {info: [{url: 'https://upload.example/file', fileId: 77, token: 'FILE_TOKEN'}]});
     await tick();
-    if (opcode === 87) {
-      assert.equal(sentOf(64).length, priorSends, 'FILE waits for MAX processing after POST');
-      emit(0, 0, 136, {fileId: 77});
+    if (opcode === 87 || opcode === 82) {
+      assert.equal(sentOf(64).length, priorSends, 'Media waits for MAX processing after POST');
+      emit(0, 0, 136, opcode === 87 ? {fileId: 77} : {videoId: 42});
       await tick();
     }
     const send = sentOf(64).at(-1);

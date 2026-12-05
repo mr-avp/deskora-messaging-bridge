@@ -49,6 +49,21 @@ private final class JournalMax: MaxWeb {
 
 @MainActor
 final class AccountTwoRoutesJournalTests: XCTestCase {
+    func testStickerDiagnosticsRoundTripOnlyAllowlistedValues() throws {
+        typealias Event = AccountTwoRoutesJournal.Event
+        let event = Event.stickerDiagnostic(route: .init(position: 1), format: .tgs,
+                                             step: .conversion, failure: .helperRejected)
+        XCTAssertEqual(try JSONDecoder().decode(Event.self, from: JSONEncoder().encode(event)), event)
+        for raw in ["stickerDiagnostic.p1.secret.conversion.helperRejected",
+                    "stickerDiagnostic.p1.tgs.PRIVATE_PATH.helperRejected",
+                    "stickerDiagnostic.p1.tgs.conversion.PRIVATE_STDERR",
+                    "stickerDiagnostic.p1.tgs.conversion.helperRejected.extra"] {
+            XCTAssertEqual(Event.parse(raw), .unknown)
+        }
+        XCTAssertEqual(AccountTwoRoutesJournal.StickerFormat(mime: "PRIVATE_MIME"), .unknown)
+        XCTAssertEqual(AccountTwoRoutesJournal.StickerFailure(error: AccountStickerError.conversionFailed), .helperRejected)
+    }
+
     private var dirs: [URL] = []
     private var suites: [String] = []
 

@@ -1,0 +1,9 @@
+Synthetic high-detail VP9 regression fixture; no user or service media.
+Generated with imageio-ffmpeg 0.6.0's FFmpeg 7.1 arm64 binary:
+ffmpeg -nostdin -v error -f lavfi -i testsrc2=size=512x512:rate=25:duration=2.96 -vf noise=alls=45:allf=t+u:all_seed=42 -c:v libvpx-vp9 -b:v 450k -crf 35 -threads 2 -an -y high-detail-vp9.webm
+
+512x512 / 25fps / 2.96s / 477195 bytes (below 512 KiB input cap).
+Old 256px GIF conversion hits RLIMIT_FSIZE (SIGXFSZ, 2097152 bytes).
+128px conversion succeeds (699646 bytes) with unchanged sandbox/limits.
+Run: BRIDGE_STICKER_TEST_APP=/path/to/MessagingBridge.app swift test --filter WebMSizeRegressionTests
+Optional private local sample: BRIDGE_WEBM_PRIVATE_SAMPLE=/private/path
