@@ -1064,6 +1064,15 @@ private struct MainWindowView: View {
                 }
                 Text(L10n.text("the_mode_changes_take_effect_immediately_the_new_mode_never_starts_automatically"))
                     .font(.caption).foregroundStyle(.secondary)
+
+                Picker(L10n.text("forward_signature"), selection: $model.forwardSignature) {
+                    ForEach(ForwardSignature.allCases) { signature in
+                        Text(signature.pickerTitle).tag(signature)
+                    }
+                }
+                Text(L10n.text("forward_signature_example_1", model.forwardSignature.exampleText))
+                    .font(.caption).foregroundStyle(.secondary)
+
                 if model.runtimeMode == .account {
                     loginLaunchSettings
                     Toggle(L10n.text("start_the_telegram_account_bridge_when_the"), isOn: Binding(

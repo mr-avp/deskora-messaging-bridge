@@ -54,10 +54,11 @@ final class AccountTwoRoutesTextTests: XCTestCase {
         super.tearDown()
     }
 
-    private func make() -> (Model, TextMax, TextTransport, BridgeSession) {
+    private func make(preset: ((UserDefaults) -> Void)? = nil) -> (Model, TextMax, TextTransport, BridgeSession) {
         let suite = "AccountRoutesText." + UUID().uuidString
         suites.append(suite)
         let defaults = UserDefaults(suiteName: suite)!
+        preset?(defaults)
         let dir = FileManager.default.temporaryDirectory
             .appendingPathComponent("AccountRoutesText-\(UUID().uuidString)", isDirectory: true)
         dirs.append(dir)
@@ -170,6 +171,32 @@ final class AccountTwoRoutesTextTests: XCTestCase {
         model.account.shutdown()
     }
 
+    /// The shared signature setting applies to the account-mode Telegram → MAX
+    /// render and switching it mid-run needs no bridge restart.
+    func testForwardSignatureNoneAndLiveSwitchOnTelegramToMAX() async {
+        let (model, max, transport, session) = make(preset: {
+            $0.set(ForwardSignature.none.rawValue, forKey: ForwardSignature.defaultsKey)
+        })
+        await authorize(session)
+        await pairAndStart(model)
+        guard model.account.running else { XCTFail(model.account.status); return }
+
+        session.processIncoming(tgText(id: 21, text: "без подписи", user: 101))
+        let token = nameToken(in: transport, type: "getUser")!
+        session.processIncoming(userFrame(extra: token, id: 101, first: "Анна", last: "Петрова"))
+        await waitFor { max.submitted.count == 1 }
+        XCTAssertEqual(max.submitted.first?.text, "без подписи",
+                       ".none must relay the bare text with no label or colon")
+
+        // Switching the persisted setting applies to the very next message.
+        model.forwardSignature = .authorAndSource
+        session.processIncoming(tgText(id: 22, text: "с подписью", user: 101))
+        await waitFor { max.submitted.count == 2 }
+        XCTAssertEqual(max.submitted.last?.text, "Анна Петрова (Telegram):\nс подписью")
+        await model.account.stop()
+        model.account.shutdown()
+    }
+
     /// The user's own message from another Telegram client is forwarded once.
     func testOwnTelegramMessageForwardedOnce() async {
         let (model, max, transport, session) = make()
@@ -224,6 +251,26 @@ final class AccountTwoRoutesTextTests: XCTestCase {
         await waitFor { max.submitted.contains { $0.text.contains("человек") } }
         try? await Task.sleep(for: .milliseconds(250))
         XCTAssertEqual(max.submitted.map(\.text), ["Я:\nчеловек"])
+        await model.account.stop()
+        model.account.shutdown()
+    }
+
+    /// A forwarded channel post in a connected group is relayed once, with the
+    /// forwarder's name. `forward_info` must not hide its content.
+    func testForwardedChannelPostRelayedOnce() async {
+        let (model, max, transport, session) = make()
+        await authorize(session)
+        await pairAndStart(model)
+        guard model.account.running else { XCTFail(model.account.status); return }
+
+        let forwarded = #"{"@type":"updateNewMessage","message":{"id":41,"chat_id":"-1001","is_outgoing":false,"sender_id":{"@type":"messageSenderUser","user_id":101},"forward_info":{"origin":{"@type":"messageOriginChannel","chat_id":-200,"message_id":77,"author_signature":"Редактор"},"date":1},"content":{"@type":"messageText","text":{"text":"пост из канала"}}}}"#
+        session.processIncoming(forwarded)
+        session.processIncoming(forwarded)
+        let token = nameToken(in: transport, type: "getUser")!
+        session.processIncoming(userFrame(extra: token, id: 101, first: "Анна"))
+        await waitFor { max.submitted.count == 1 }
+        try? await Task.sleep(for: .milliseconds(150))
+        XCTAssertEqual(max.submitted.map(\.text), ["Анна:\nпост из канала"])
         await model.account.stop()
         model.account.shutdown()
     }

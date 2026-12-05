@@ -387,6 +387,31 @@ final class ExperimentalTwoRoutesTests: XCTestCase {
         await model.stopExperimental()
     }
 
+    /// The shared signature setting applies to both experimental routes:
+    /// MAX → Telegram captions and Telegram → MAX texts, in every mode.
+    func testForwardSignatureAppliesToBothExperimentalRoutes() async {
+        for (signature, maxToTG, tgToMax) in
+            [(ForwardSignature.none, "из A", "текст в A"),
+             (ForwardSignature.authorAndSource, "<b>Маша (MAX)</b>:\nиз A", "Анна (Telegram):\nтекст в A")] {
+            let (model, max) = makeModel(preset: {
+                $0.set(signature.rawValue, forKey: ForwardSignature.defaultsKey)
+            })
+            configurePairs(model)
+            TwoRouteTelegram.queue([[], [tgUpdate(id: 1, chat: "-101", text: "текст в A")]])
+            await model.startExperimental()
+            XCTAssertTrue(model.experimentalRunning, model.experimentalStatus)
+            model.receive(["kind": "message", "chat": "-2001", "id": "m1", "sender": "Маша", "text": "из A"])
+
+            await waitFor { max.sentTexts.count >= 1 && TwoRouteTelegram.snapshot().sent.count >= 1 }
+            XCTAssertEqual(max.sentTexts.first?.text, tgToMax,
+                           "\(signature): unexpected Telegram → MAX text")
+            XCTAssertEqual(TwoRouteTelegram.snapshot().sent.compactMap { $0["text"] as? String },
+                           [maxToTG], "\(signature): unexpected MAX → Telegram text")
+            await model.stopExperimental()
+            TwoRouteTelegram.reset()
+        }
+    }
+
     func testDuplicatesFromBothDirectionsAreIgnored() async {
         let (model, max) = makeModel()
         configurePairs(model)

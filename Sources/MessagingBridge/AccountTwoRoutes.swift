@@ -1171,7 +1171,11 @@ final class AccountTwoRouteBridge: ObservableObject {
             skip(index: index, reason: L10n.text("the_queue_is_full"), direction: .toMAX)
             return
         }
-        let parts = RelayPolicy.plainParts(author: message.author, text: message.text, limit: 4000)
+        // Read at receive time: a signature change in Settings applies to the
+        // next message without restarting the bridge.
+        let signature = ForwardSignature.load(from: defaults)
+        let parts = RelayPolicy.plainParts(author: message.author, text: message.text, limit: 4000,
+                                           source: .telegram, signature: signature)
         if let media = message.media {
             state.toMAX.append(.media(media, caption: parts.first ?? "", hasText: !message.text.isEmpty))
             state.toMAX.append(contentsOf: parts.dropFirst().map(AccountToMAX.text))
@@ -1215,7 +1219,9 @@ final class AccountTwoRouteBridge: ObservableObject {
             return
         }
         let sender = (data["sender"] as? String) ?? "Участник MAX"
-        let parts = RelayPolicy.plainParts(author: sender, text: text, limit: references.isEmpty ? 4000 : 1024)
+        let signature = ForwardSignature.load(from: defaults)
+        let parts = RelayPolicy.plainParts(author: sender, text: text, limit: references.isEmpty ? 4000 : 1024,
+                                           source: .max, signature: signature)
         if references.isEmpty {
             state.toTG.append(contentsOf: parts.map(AccountToTelegram.text))
         } else {

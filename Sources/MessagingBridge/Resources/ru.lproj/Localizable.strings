@@ -210,6 +210,14 @@
 "forget_saved_bot_token_question" = "Забыть сохранённый токен?";
 "forget_saved_credentials" = "Забыть сохранённые реквизиты";
 "forget_saved_credentials_2" = "Забыть сохранённые реквизиты?";
+"forward_signature" = "Подпись пересылки";
+"forward_signature_author" = "Имя автора";
+"forward_signature_author_and_source" = "Имя автора и источник";
+"forward_signature_example_1" = "Пример: %1$@";
+"forward_signature_example_author" = "Анна: Привет!";
+"forward_signature_example_author_and_source" = "Анна (MAX): Привет!";
+"forward_signature_example_none" = "Привет!";
+"forward_signature_none" = "Без подписи";
 "forwarded_1_media_skipped_2" = "Передано: %1$@ · Вложения пропущены: %2$@";
 "forwarded_1_skipped_2" = "Передано: %1$@ · Пропущено: %2$@";
 "forwarded_this_session_1" = "Перенесено за сеанс: %1$@";
