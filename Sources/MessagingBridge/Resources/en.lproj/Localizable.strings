@@ -210,6 +210,14 @@
 "forget_saved_bot_token_question" = "Forget saved token?";
 "forget_saved_credentials" = "Forget Saved Credentials";
 "forget_saved_credentials_2" = "Forget saved credentials?";
+"forward_signature" = "Forward signature";
+"forward_signature_author" = "Author name";
+"forward_signature_author_and_source" = "Author name and source";
+"forward_signature_example_1" = "Example: %1$@";
+"forward_signature_example_author" = "Anna: Hi!";
+"forward_signature_example_author_and_source" = "Anna (MAX): Hi!";
+"forward_signature_example_none" = "Hi!";
+"forward_signature_none" = "No signature";
 "forwarded_1_media_skipped_2" = "Forwarded: %1$@ · Media skipped: %2$@";
 "forwarded_1_skipped_2" = "Forwarded: %1$@ · Skipped: %2$@";
 "forwarded_this_session_1" = "Forwarded this session: %1$@";

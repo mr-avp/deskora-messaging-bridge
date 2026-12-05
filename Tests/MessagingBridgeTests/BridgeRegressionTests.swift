@@ -153,7 +153,8 @@ final class BridgeRegressionTests: XCTestCase {
         super.tearDown()
     }
 
-    private func makeModel(max: MockMaxWeb, voiceIDRangeDiagnostic: Bool = false) -> Model {
+    private func makeModel(max: MockMaxWeb, voiceIDRangeDiagnostic: Bool = false,
+                           forwardSignature: ForwardSignature? = nil) -> Model {
         let suite = "BridgeRegression." + UUID().uuidString
         suites.append(suite)
         let defaults = UserDefaults(suiteName: suite)!
@@ -164,6 +165,9 @@ final class BridgeRegressionTests: XCTestCase {
         if voiceIDRangeDiagnostic {
             defaults.set(true, forKey: "messaging-bridge.auto-relay")
             defaults.set(true, forKey: "messaging-bridge.auto-recover")
+        }
+        if let forwardSignature {
+            defaults.set(forwardSignature.rawValue, forKey: ForwardSignature.defaultsKey)
         }
         let model = Model(defaults: defaults, eventLog: eventLog, max: max, voiceIDRangeDiagnostic: voiceIDRangeDiagnostic, accountEnabled: false)
         model.receive(["kind": "ready", "groups": [["id": "MAX-1", "title": "Family MAX"]]])
@@ -359,6 +363,108 @@ final class BridgeRegressionTests: XCTestCase {
         XCTAssertTrue(snapshot.offsets.contains(44), "offset must advance past consumed updates")
         XCTAssertFalse(snapshot.methods.contains("sendMessage"),
                        "Telegram → MAX must not send back through Telegram")
+        model.stopByUser()
+    }
+
+    /// The shared signature setting changes the bot-mode Telegram → MAX render.
+    /// `.none` relays the bare text; `.authorAndSource` labels the Telegram side.
+    func testForwardSignatureChangesTelegramToMAXRender() async {
+        let now = Int(Date().timeIntervalSince1970)
+
+        func update(id: Int, date: Int, text: String) -> [String: Any] {
+            [
+                "update_id": id,
+                "message": [
+                    "message_id": id,
+                    "date": date,
+                    "chat": ["id": NSNumber(value: Int64(-100)), "type": "group", "title": "Family TG"],
+                    "from": ["id": 1, "first_name": "Анна", "is_bot": false],
+                    "text": text
+                ] as [String: Any]
+            ]
+        }
+
+        for (signature, expected) in [(ForwardSignature.none, "Привет <b>родные</b>"),
+                                      (ForwardSignature.authorAndSource, "Анна (Telegram):\nПривет <b>родные</b>")] {
+            let max = MockMaxWeb()
+            let model = makeModel(max: max, forwardSignature: signature)
+            ScriptedTelegramProtocol.queue(updates: [
+                [update(id: 41, date: 1, text: "старое")],
+                [update(id: 42, date: now + 1, text: "Привет <b>родные</b>")]
+            ])
+            await model.start()
+            await waitFor { max.sentTexts.contains { $0.contains("Привет") } }
+            XCTAssertEqual(max.sentTexts, [expected], "\(signature): unexpected Telegram → MAX text")
+            model.stopByUser()
+        }
+    }
+
+    /// MAX → Telegram captions follow the same shared setting in both directions.
+    func testForwardSignatureChangesMAXToTelegramRender() async {
+        for (signature, expected) in [(ForwardSignature.none, "из MAX"),
+                                      (ForwardSignature.authorAndSource, "<b>Маша (MAX)</b>:\nиз MAX")] {
+            ScriptedTelegramProtocol.reset()
+            let max = MockMaxWeb()
+            let model = makeModel(max: max, forwardSignature: signature)
+            ScriptedTelegramProtocol.queue(updates: [[], []])
+            await model.start()
+            model.receive(["kind": "message", "chat": "MAX-1", "id": "m1", "sender": "Маша", "text": "из MAX"])
+            await waitFor { !ScriptedTelegramProtocol.snapshot().sent.isEmpty }
+            XCTAssertEqual(ScriptedTelegramProtocol.snapshot().sent.compactMap { $0["text"] as? String },
+                           [expected], "\(signature): unexpected MAX → Telegram text")
+            model.stopByUser()
+        }
+    }
+
+    /// A forwarded channel post still arrives as a normal `message` update.
+    /// `forward_origin` must not hide its text or caption/media from the
+    /// connected Telegram group.
+    func testForwardedChannelPostTextAndCaptionReachMax() async {
+        let max = MockMaxWeb()
+        let model = makeModel(max: max)
+        let now = Int(Date().timeIntervalSince1970)
+        let bytes = Data("jpeg".utf8)
+        ScriptedTelegramProtocol.queue(files: ["FWD-PHOTO": bytes])
+
+        func forwarded(id: Int, extra: [String: Any]) -> [String: Any] {
+            var message: [String: Any] = [
+                "message_id": id,
+                "date": now + id,
+                "chat": ["id": NSNumber(value: Int64(-100)), "type": "group", "title": "Family TG"],
+                "from": ["id": 1, "first_name": "Анна", "is_bot": false],
+                "forward_origin": [
+                    "type": "channel",
+                    "date": now - 100,
+                    "chat": ["id": NSNumber(value: Int64(-200)), "type": "channel", "title": "Канал"],
+                    "message_id": 700 + id
+                ] as [String: Any]
+            ]
+            for (key, value) in extra { message[key] = value }
+            return ["update_id": id, "message": message]
+        }
+
+        ScriptedTelegramProtocol.queue(updates: [
+            [],
+            [
+                forwarded(id: 50, extra: ["text": "пост из канала"]),
+                forwarded(id: 51, extra: [
+                    "caption": "подпись из канала",
+                    "photo": [["file_id": "FWD-PHOTO", "file_size": bytes.count,
+                               "width": 1, "height": 1]] as [[String: Any]]
+                ])
+            ]
+        ])
+
+        await model.start()
+        await waitFor {
+            max.sentTexts.contains { $0.contains("пост из канала") } && max.sentMedia.count == 1
+        }
+
+        XCTAssertEqual(max.sentTexts, ["Анна:\nпост из канала"],
+                       "a forwarded channel post keeps its text and the forwarder's name")
+        XCTAssertEqual(max.sentMedia.first?.text, "Анна:\nподпись из канала")
+        XCTAssertEqual(max.sentMedia.first?.kind, .photo)
+        XCTAssertEqual(model.count, 2)
         model.stopByUser()
     }
 

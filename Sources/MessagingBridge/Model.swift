@@ -365,6 +365,12 @@ enum MaxPageLoad: Equatable {
     @Published var preferredLanguage: AppLanguage {
         didSet { preferredLanguage.save(to: defaults) }
     }
+    /// How relayed messages show their author. One shared setting for every
+    /// mode and direction; persisted immediately and read at render time, so a
+    /// change applies to new messages without restarting the bridge.
+    @Published var forwardSignature: ForwardSignature = .author {
+        didSet { forwardSignature.save(to: defaults) }
+    }
     let voiceIDRangeDiagnostic: Bool
     private var didArmVoiceIDRange = false
 
@@ -375,6 +381,7 @@ enum MaxPageLoad: Equatable {
          loginItem: LoginItemService? = nil, legacyLoginAgent: URL? = nil) {
         self.defaults = defaults
         self.preferredLanguage = AppLanguage.load(from: defaults)
+        self.forwardSignature = ForwardSignature.load(from: defaults)
         self.loginItem = loginItem
         self.legacyLoginAgent = legacyLoginAgent
         self.savedBotToken = .init(store: botSecretStore, account: "telegram-bot-token")
@@ -797,7 +804,8 @@ enum MaxPageLoad: Equatable {
             }
             guard RelayPolicy.accept(chat: chat, allowed: maxID, text: text, hasMedia: !media.isEmpty),
                   seen.insert("max:\(id)").inserted else { return }
-            let caption = RelayPolicy.render(author: sender, text: text)
+            let caption = RelayPolicy.render(author: sender, text: text,
+                                             source: .max, signature: forwardSignature)
             guard caption.utf16.count <= 4000 else { recoveryBlocked = true; eventLog.record(.recoveryBlocked, level: .warning); stop(L10n.text("a_max_message_was_too_long_the"), manual: false); return }
             guard queue.count < 100, seen.count < 10000 else { recoveryBlocked = true; eventLog.record(.recoveryBlocked, level: .warning); stop(L10n.text("the_queue_is_full_the_bridge_stopped"), manual: false); return }
             queue.append(RelayMessage(id: id, chat: chat, sender: sender, text: text, media: media))
@@ -1347,7 +1355,9 @@ enum MaxPageLoad: Equatable {
                             let renderedParts = RelayPolicy.plainParts(
                                 author: Self.telegramName(sender),
                                 text: content,
-                                limit: media == nil ? TelegramLimits.messageUnits : TelegramLimits.captionUnits
+                                limit: media == nil ? TelegramLimits.messageUnits : TelegramLimits.captionUnits,
+                                source: .telegram,
+                                signature: forwardSignature
                             )
                             let rendered = renderedParts.first ?? ""
                             if let media {
@@ -1425,7 +1435,9 @@ enum MaxPageLoad: Equatable {
                             let parts = RelayPolicy.telegramParts(
                                 author: message.sender,
                                 text: message.text,
-                                limit: message.media.isEmpty ? TelegramLimits.messageUnits : TelegramLimits.captionUnits
+                                limit: message.media.isEmpty ? TelegramLimits.messageUnits : TelegramLimits.captionUnits,
+                                source: .max,
+                                signature: forwardSignature
                             )
                             if message.media.isEmpty {
                                 for part in parts {
@@ -1619,7 +1631,8 @@ enum MaxPageLoad: Equatable {
         guard RelayPolicy.accept(chat: chat, allowed: experimentalPairs[index].maxID,
                                  text: text, hasMedia: !media.isEmpty) else { return }
         if media.isEmpty {
-            let parts = RelayPolicy.telegramParts(author: sender, text: text, limit: TelegramLimits.messageUnits)
+            let parts = RelayPolicy.telegramParts(author: sender, text: text, limit: TelegramLimits.messageUnits,
+                                                  source: .max, signature: forwardSignature)
             state.maxToTg.append(contentsOf: parts.map { .maxText(sender: sender, text: $0) })
         } else {
             state.maxToTg.append(.maxMedia(sender: sender, text: text, media: media))
@@ -1645,7 +1658,8 @@ enum MaxPageLoad: Equatable {
             if TelegramLimits.isTooBigDownload(error) { throw ExperimentalRelayError.attachmentTooBig }
             throw error
         }
-        let parts = RelayPolicy.plainParts(author: author, text: text, limit: TelegramLimits.captionUnits)
+        let parts = RelayPolicy.plainParts(author: author, text: text, limit: TelegramLimits.captionUnits,
+                                           source: .telegram, signature: forwardSignature)
         do {
             try await max.sendMedia(
                 chat: maxChat, kind: media.maxKind, data: data, text: parts.first ?? "",
@@ -1665,7 +1679,8 @@ enum MaxPageLoad: Equatable {
     private func relayExperimentalMaxMediaToTelegram(
         api: Telegram, tgChat: String, sender: String, text: String, media: [RelayMedia]
     ) async throws {
-        let parts = RelayPolicy.telegramParts(author: sender, text: text, limit: TelegramLimits.captionUnits)
+        let parts = RelayPolicy.telegramParts(author: sender, text: text, limit: TelegramLimits.captionUnits,
+                                              source: .max, signature: forwardSignature)
         var captionSent = false
         for (index, item) in media.enumerated() {
             let label = index == 0 ? (parts.first ?? "") : ""
@@ -1777,7 +1792,8 @@ enum MaxPageLoad: Equatable {
                                 state.tgToMax.append(.tgMedia(media: incoming, author: author, text: content))
                             } else {
                                 let parts = RelayPolicy.plainParts(
-                                    author: author, text: content, limit: TelegramLimits.messageUnits
+                                    author: author, text: content, limit: TelegramLimits.messageUnits,
+                                    source: .telegram, signature: forwardSignature
                                 )
                                 state.tgToMax.append(contentsOf: parts.map { .tgText($0) })
                             }

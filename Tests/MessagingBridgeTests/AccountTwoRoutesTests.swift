@@ -50,6 +50,11 @@ private final class AccountMax: MaxWeb {
     private(set) var deliveryOrder: [String] = []
     private(set) var configured: [[String]] = []
     var failingChats: Set<String> = []
+    var textError: Error = Failure.rejected
+    private(set) var textAttempts = 0
+    var rejectingMedia = false
+    var mediaError: Error?
+    var mediaGate: (() async -> Void)?
     var groupsGate: (() async throws -> Void)?
     private(set) var groupLoads = 0
     override var websiteDataStore: WKWebsiteDataStore { fixtureStore }
@@ -62,7 +67,8 @@ private final class AccountMax: MaxWeb {
         if let run { lastRun = run }
     }
     override func sendAccount(chat: String, text: String, run: UUID) async throws {
-        if failingChats.contains(chat) { throw Failure.rejected }
+        textAttempts += 1
+        if failingChats.contains(chat) { throw textError }
         submittedTexts.append((chat, text))
         deliveryOrder.append(chat + ":text")
     }
@@ -70,6 +76,9 @@ private final class AccountMax: MaxWeb {
                                    fileName: String, mime: String, duration: Int, run: UUID) async throws {
         submittedMedia.append((chat, kind, fileName, mime, data))
         deliveryOrder.append(chat + ":media")
+        await mediaGate?()
+        if let mediaError { throw mediaError }
+        if rejectingMedia { throw MaxWeb.AccountSendError.rejected }
     }
     override func refreshGroups() async throws -> [MessagingBridge.Group] {
         groupLoads += 1
@@ -92,10 +101,12 @@ final class AccountTwoRoutesTests: XCTestCase {
 
     private func make(enabled: Bool = true, mediaCache: ManagedMediaCache? = nil,
                       launchOptIn: Bool? = nil,
-                      storedPairs: [AccountPair]? = nil) -> (Model, AccountMax, FakeAccountTransport, BridgeSession) {
+                      storedPairs: [AccountPair]? = nil,
+                      preset: ((UserDefaults) -> Void)? = nil) -> (Model, AccountMax, FakeAccountTransport, BridgeSession) {
         let suite = "AccountRoutes." + UUID().uuidString
         suites.append(suite)
         let defaults = UserDefaults(suiteName: suite)!
+        preset?(defaults)
         if let launchOptIn { defaults.set(launchOptIn, forKey: AccountTwoRouteBridge.autoStartOnLaunchKey) }
         if let storedPairs { defaults.set(try! JSONEncoder().encode(storedPairs), forKey: AccountTwoRoutes.pairsKey) }
         let dir = FileManager.default.temporaryDirectory
@@ -160,6 +171,36 @@ final class AccountTwoRoutesTests: XCTestCase {
         let value = object["chat_id"]
         if let number = value as? NSNumber { return number.stringValue }
         return value as? String
+    }
+
+    /// Texts of the TDLib sendMessage requests (MAX → Telegram direction).
+    private func tgSentTexts(in transport: FakeAccountTransport) -> [String] {
+        transport.sent.compactMap { json in
+            guard let data = json.data(using: .utf8),
+                  let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  object["@type"] as? String == "sendMessage",
+                  let content = object["input_message_content"] as? [String: Any],
+                  let formatted = content["text"] as? [String: Any] else { return nil }
+            return formatted["text"] as? String
+        }
+    }
+
+    /// Receipts for every sent sendMessage so `sendBridge` continuations resume:
+    /// a pending-state @extra response (temporary ID) plus the terminal
+    /// updateMessageSendSucceeded that finishes the request.
+    private func receiptPendingSends(_ transport: FakeAccountTransport, replied: inout Set<String>) {
+        for json in transport.sent {
+            guard let data = json.data(using: .utf8),
+                  let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  object["@type"] as? String == "sendMessage",
+                  let extra = object["@extra"] as? String,
+                  !replied.contains(extra) else { continue }
+            replied.insert(extra)
+            let chat = (object["chat_id"] as? NSNumber)?.stringValue
+                ?? (object["chat_id"] as? String) ?? "-100"
+            transport.enqueue(#"{"@type":"message","chat_id":"\#(chat)","id":41,"sending_state":{"@type":"messageSendingStatePending"},"@extra":"\#(extra)"}"#)
+            transport.enqueue(#"{"@type":"updateMessageSendSucceeded","old_message_id":41,"message":{"chat_id":"\#(chat)","id":52}}"#)
+        }
     }
 
     func testLaunchStartWaitsForRestoredConnectionsAndCompleteListsOnce() async {
@@ -445,6 +486,7 @@ final class AccountTwoRoutesTests: XCTestCase {
             ("animated", "Webp", AccountStickerTests.animatedWebP, 2, 0.4),
             ("vector", "Tgs", AccountStickerTests.vectorTGS, 6, 0.6),
             ("video", "Webm", AccountStickerTests.videoWebM, 18, 0.6),
+            ("fractional", "Tgs", AccountStickerTests.fractionalTGS, 6, 6 / 29.97),
             ("external-asset", "Tgs", AccountStickerTests.externalAssetTGS, 0, 0)
         ]
         let folder = cache.tdlibURL.appendingPathComponent("stickers")
@@ -462,9 +504,14 @@ final class AccountTwoRoutesTests: XCTestCase {
             session.processIncoming(#"{"@type":"ok","@extra":"\#(extra)-delete"}"#)
             XCTAssertEqual(try cache.usage(), 0)
             if frames == 0 {
+                XCTAssertTrue(model.account.journal.entries.contains {
+                    $0.event == .stickerDiagnostic(route: .init(position: 1), format: .tgs,
+                                                  step: .conversion, failure: .unsupported)
+                })
                 XCTAssertEqual(model.account.skipped, [1, 0])
                 XCTAssertEqual(max.submittedMedia.count, index)
                 XCTAssertTrue(model.account.routeStatus[0].contains("Telegram → MAX · TGS · конвертация"))
+                XCTAssertTrue(model.account.routeStatus[0].contains("неподдерживаемые возможности"))
                 continue
             }
             guard max.submittedMedia.count == index + 1 else {
@@ -474,7 +521,7 @@ final class AccountTwoRoutesTests: XCTestCase {
             let outbound = max.submittedMedia[index]
             let ext = frames > 1 ? "gif" : "png"
             XCTAssertEqual(outbound.chat, "-2001")
-            XCTAssertEqual(outbound.kind, frames > 1 ? .file : .photo)
+            XCTAssertEqual(outbound.kind, .photo)
             XCTAssertEqual(outbound.name, "sticker.\(ext)")
             XCTAssertEqual(outbound.mime, "image/\(ext)")
             let category = ["Webp": "WebP", "Webm": "WebM", "Tgs": "TGS"][format]
@@ -510,7 +557,7 @@ final class AccountTwoRoutesTests: XCTestCase {
                 try outbound.bytes.write(to: URL(fileURLWithPath: directory).appendingPathComponent("\(name).\(ext)"))
             }
         }
-        XCTAssertEqual(model.account.sent, [4, 0])
+        XCTAssertEqual(model.account.sent, [5, 0])
     }
 
     func testStickerIngressStatusesDistinguishDirectionsAndHideRawFormat() async throws {
@@ -647,6 +694,36 @@ final class AccountTwoRoutesTests: XCTestCase {
         XCTAssertFalse(model.account.wantsRunning)
     }
 
+    /// The shared signature setting applies to the account-mode MAX → Telegram
+    /// direction; switching it mid-run needs no bridge restart.
+    func testForwardSignatureNoneThenLiveSwitchOnMAXToTelegram() async throws {
+        let (model, max, transport, session) = make(preset: {
+            $0.set(ForwardSignature.none.rawValue, forKey: ForwardSignature.defaultsKey)
+        })
+        await authorize(session)
+        await pair(model)
+        await model.account.start()
+        guard model.account.running else { XCTFail(model.account.status); return }
+
+        let run = try XCTUnwrap(max.lastRun)
+        var replied: Set<String> = []
+        max.onMessage?(["kind": "message", "accountRun": run.uuidString, "chat": "-2002", "id": "m1",
+                        "sender": "Маша", "text": "без подписи"])
+        await waitFor { !self.tgSentTexts(in: transport).isEmpty }
+        receiptPendingSends(transport, replied: &replied)
+        XCTAssertEqual(tgSentTexts(in: transport), ["без подписи"],
+                       ".none must relay the bare text with no label or colon")
+
+        // Switching the persisted setting applies to the very next message.
+        model.forwardSignature = .authorAndSource
+        max.onMessage?(["kind": "message", "accountRun": run.uuidString, "chat": "-2002", "id": "m2",
+                        "sender": "Маша", "text": "с подписью"])
+        await waitFor { self.tgSentTexts(in: transport).count == 2 }
+        receiptPendingSends(transport, replied: &replied)
+        XCTAssertEqual(tgSentTexts(in: transport).last, "Маша (MAX):\nс подписью")
+        await model.account.stop()
+    }
+
     func testRoutingBothPairsBothDirectionsWithOneReceiver() async throws {
         let (model, max, transport, session) = make()
         await authorize(session)
@@ -740,6 +817,115 @@ final class AccountTwoRoutesTests: XCTestCase {
         XCTAssertEqual(model.account.sent[1], 0, "recording a TDLib send does not confirm it")
         await model.account.stop()
         model.account.shutdown()
+    }
+
+    func testMediaRejectionDoesNotLatchEitherTelegramToMAXRoute() async throws {
+        try await mediaFailureScenario(ambiguous: false)
+    }
+
+    func testAmbiguousMediaTimeoutIsNotRetried() async throws {
+        try await mediaFailureScenario(ambiguous: true)
+    }
+
+    private func mediaFailureScenario(ambiguous: Bool) async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        dirs.append(root)
+        let cache = try ManagedMediaCache(root: root, freeSpace: { 2_000_000_000 })
+        let (model, max, transport, session) = make(mediaCache: cache)
+        defer { model.account.shutdown() }
+        max.rejectingMedia = true
+        if ambiguous { max.mediaError = URLError(.timedOut) }
+        var releaseMedia: [CheckedContinuation<Void, Never>] = []
+        max.mediaGate = { await withCheckedContinuation { releaseMedia.append($0) } }
+        await authorize(session)
+        session.processIncoming(#"{"@type":"ok","@extra":"bridge-media-storage-option"}"#)
+        session.processIncoming(#"{"@type":"ok","@extra":"bridge-media-disable-optimizer"}"#)
+        await pair(model)
+        await model.account.start()
+        for index in 1...2 {
+            session.processIncoming(#"{"@type":"updateNewMessage","message":{"id":21,"chat_id":"-100\#(index)","content":{"@type":"messagePhoto","caption":{"text":"original caption"},"photo":{"sizes":[{"type":"x","width":1,"height":1,"photo":{"id":\#(index)}}]}}}}"#)
+        }
+        await waitFor { transport.sent.filter { $0.contains("downloadFile") }.count == 2 }
+        let requests = transport.sent.compactMap {
+            (try? JSONSerialization.jsonObject(with: Data($0.utf8))) as? [String: Any]
+        }.filter { $0["@type"] as? String == "downloadFile" }
+        XCTAssertEqual(requests.count, 2)
+        let photos = cache.tdlibURL.appendingPathComponent("photos")
+        try FileManager.default.createDirectory(at: photos, withIntermediateDirectories: false)
+        for request in requests {
+            let id = try XCTUnwrap(request["file_id"] as? Int)
+            let extra = try XCTUnwrap(request["@extra"] as? String)
+            let path = photos.appendingPathComponent("photo-\(id).jpg")
+            try Data([1, 2, 3]).write(to: path)
+            session.processIncoming(#"{"@type":"file","@extra":"\#(extra)","id":\#(id),"local":{"path":"\#(path.path)","is_downloading_completed":true}}"#)
+            // Queue a text while the failed media is still being processed.
+            session.processIncoming(tgText(id: 22, chat: "-100\(id)", text: "queued"))
+        }
+        await waitFor { releaseMedia.count == 2 }
+        releaseMedia.forEach { $0.resume() }
+        let result: AccountTwoRoutesJournal.SendResult = ambiguous ? .timeout : .failure
+        await waitFor { model.account.journal.entries.filter {
+            $0.event == .routeSend(route: .init(position: 1), direction: .toMAX, result: result)
+            || $0.event == .routeSend(route: .init(position: 2), direction: .toMAX, result: result)
+        }.count == 2 }
+        for index in 1...2 {
+            session.processIncoming(tgText(id: 23, chat: "-100\(index)", text: "later"))
+            session.processIncoming(tgText(id: 23, chat: "-100\(index)", text: "duplicate"))
+            model.account.receiveMAX(["accountRun": max.lastRun!.uuidString, "chat": "-200\(index)",
+                                      "id": "reverse", "text": "reverse"])
+        }
+        if ambiguous {
+            try? await Task.sleep(for: .milliseconds(100))
+            XCTAssertTrue(max.submittedTexts.isEmpty)
+            XCTAssertEqual(max.submittedMedia.count, 2, "uncertain media is never retried")
+            XCTAssertTrue(model.account.activePairIDs.isEmpty)
+            return
+        }
+        await waitFor { max.submittedTexts.count == 4 }
+        XCTAssertEqual(max.submittedTexts.filter { $0.chat == "-2001" }.map(\.text), ["Telegram:\nqueued", "Telegram:\nlater"])
+        XCTAssertEqual(max.submittedTexts.filter { $0.chat == "-2002" }.map(\.text), ["Telegram:\nqueued", "Telegram:\nlater"])
+        await waitFor { transport.sent.filter { self.tgChatID(in: $0) != nil }.count == 2 }
+        for frame in transport.sent.filter({ self.tgChatID(in: $0) != nil }) {
+            let request = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(frame.utf8)) as? [String: Any])
+            let extra = try XCTUnwrap(request["@extra"] as? String)
+            let chat = try XCTUnwrap(tgChatID(in: frame))
+            session.processIncoming(#"{"@type":"message","@extra":"\#(extra)","chat_id":"\#(chat)","id":90}"#)
+            session.processIncoming(tgText(id: 90, chat: chat, text: "reverse", outgoing: true))
+        }
+        await waitFor { model.account.sent == [3, 3] }
+        session.processIncoming(tgText(id: 100, chat: "-1999", text: "outside"))
+        try? await Task.sleep(for: .milliseconds(50))
+        XCTAssertEqual(max.submittedTexts.count, 4, "no bridge echo or outside-chat delivery")
+        XCTAssertEqual(model.account.activePairIDs.count, 2)
+        XCTAssertTrue(model.account.running)
+        XCTAssertEqual(model.account.journal.entries.filter {
+            $0.event == .routeSend(route: .init(position: 1), direction: .toMAX, result: .failure)
+            || $0.event == .routeSend(route: .init(position: 2), direction: .toMAX, result: .failure)
+        }.count, 2)
+        XCTAssertEqual(max.submittedMedia.count, 2, "rejected media is never retried")
+    }
+
+    func testConfirmedTextRejectionAllowsLaterTextInBothPairs() async {
+        let (model, max, _, session) = make()
+        defer { model.account.shutdown() }
+        max.failingChats = ["-2001", "-2002"]
+        max.textError = MaxWeb.AccountSendError.rejected
+        await authorize(session)
+        await pair(model)
+        await model.account.start()
+        for index in 1...2 {
+            session.processIncoming(tgText(id: 21, chat: "-100\(index)", text: "rejected"))
+        }
+        await waitFor { max.textAttempts == 2 }
+        max.failingChats = []
+        for index in 1...2 {
+            session.processIncoming(tgText(id: 22, chat: "-100\(index)", text: "later"))
+            session.processIncoming(tgText(id: 22, chat: "-100\(index)", text: "duplicate"))
+        }
+        await waitFor { model.account.sent == [1, 1] }
+        XCTAssertEqual(max.submittedTexts.map(\.text), ["Telegram:\nlater", "Telegram:\nlater"])
+        XCTAssertEqual(max.textAttempts, 4, "no retry of rejected text or duplicate delivery")
+        XCTAssertEqual(model.account.activePairIDs.count, 2)
     }
 
     func testFailureInOnePairDoesNotStopTheOther() async {
