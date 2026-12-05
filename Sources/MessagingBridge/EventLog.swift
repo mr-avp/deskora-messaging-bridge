@@ -7,10 +7,25 @@ enum RelayStage: String, Codable, CaseIterable {
     case parsed
     case downloaded
     case sendStarted
+    case accountMediaPhoto = "accountMedia.photo"
+    case accountMediaVideo = "accountMedia.video"
+    case accountMediaVideoNote = "accountMedia.videoNote"
+    case accountMediaFile = "accountMedia.file"
+    case mediaSendAckWithError
+    case mediaSendUnknownError
+    case mediaSendRestricted = "mediaSend.error.user.restricted.send"
+    case mediaSendForwardNotAllowed = "mediaSend.chat.send.msg.no.permission.because.forwardNotAllowed"
+    case mediaSendCommentsBlocked = "mediaSend.comments.channel.send.msg.no.permission.because.blocked"
+    case mediaSendServiceUnavailable = "mediaSend.service.unavailable"
     case sendSucceeded
     case uploadRegistered
     case uploaded
     case uploadFailed
+    case videoPostIncomplete
+    case videoPostRejected
+    case videoProcessingConfirmed
+    case videoProcessingRejected
+    case videoProcessingTimeout
     case filePostIncomplete
     case filePostRejected
     case fileProcessingConfirmed
@@ -48,7 +63,10 @@ enum RelayStage: String, Codable, CaseIterable {
 
     var isFailure: Bool {
         switch self {
-        case .uploadFailed, .filePostIncomplete, .filePostRejected, .fileProcessingRejected,
+        case .mediaSendAckWithError, .mediaSendUnknownError, .mediaSendRestricted,
+             .mediaSendForwardNotAllowed, .mediaSendCommentsBlocked, .mediaSendServiceUnavailable,
+             .videoPostIncomplete, .videoPostRejected, .videoProcessingRejected, .videoProcessingTimeout,
+             .uploadFailed, .filePostIncomplete, .filePostRejected, .fileProcessingRejected,
              .fileProcessingTimeout, .sendRejected, .sendRejectedWithCode, .sendRejectedWithError,
              .sendRejectedNoDetail, .voiceUploadIncomplete, .voiceUploadRejected, .voiceSendAckWithError,
              .voiceSendUnknownError, .voiceSendRestricted, .voiceSendForwardNotAllowed,

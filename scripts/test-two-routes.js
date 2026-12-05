@@ -105,6 +105,19 @@ const tick = () => new Promise(setImmediate);
       ['uploadRegistered', 'uploaded', 'attachBuilt', 'sendAccepted']);
     return send;
   };
+  // Raw animated GIF bytes use the image uploader without canvas/first-frame conversion.
+  const gif = process.env.BRIDGE_GIF_PRIVATE_SAMPLE ? fs.readFileSync(process.env.BRIDGE_GIF_PRIVATE_SAMPLE)
+    : Buffer.from('R0lGODlhAQABAIAAAAAAAP///yH5BAAKAAAALAAAAAABAAEAAAIBRAAh+QQACgAAACwAAAAAAQABAAACAkwAOw==','base64');
+  const pendingGIF = relay.sendMedia('-2001', 'photo', gif.toString('base64'), '', 'sticker.gif', 'image/gif');
+  const gifRegister = sentOf(80).at(-1);
+  emit(1, gifRegister.seq, 80, {url:'https://upload.example/photo-gif'});
+  await tick();
+  const gifSend = sentOf(64).at(-1);
+  assert.equal(gifSend.payload.message.attaches[0]._type, 'PHOTO');
+  assert.equal(uploads.at(-1).value.type, 'image/gif');
+  assert.deepEqual(Buffer.from(uploads.at(-1).value.parts[0]), gif);
+  emit(1, gifSend.seq, 64, {}); await pendingGIF;
+  uploads.length = 0;
   const photoSendA = await sendPhoto('-2001', photoA, 'photo-a.jpg', 'фото A');
   const photoSendB = await sendPhoto('-2002', photoB, 'photo-b.jpg', 'фото B');
   assert.equal(photoSendA.payload.chatId, -2001);
@@ -118,11 +131,58 @@ const tick = () => new Promise(setImmediate);
   const videoReg = sentOf(82).at(-1);
   emit(1, videoReg.seq, 82, {info: [{url: 'https://upload.example/video-a', videoId: 41, token: 'VIDEO_A'}]});
   await tick();
+  assert.equal(sentOf(64).at(-1).payload.message.attaches[0]._type, 'PHOTO', 'VIDEO must wait for processing');
+  emit(0, 0, 136, {videoId: 999});
+  emit(0, 0, 136, {fileId: 41});
+  await tick();
+  assert.equal(sentOf(64).at(-1).payload.message.attaches[0]._type, 'PHOTO');
+  emit(0, 0, 136, {videoId: 41});
+  await tick();
   const videoSend = sentOf(64).at(-1);
   assert.equal(videoSend.payload.chatId, -2001);
   assert.equal(videoSend.payload.message.attaches[0]._type, 'VIDEO');
   emit(1, videoSend.seq, 64, {});
   assert.equal(await videoDone, true);
+
+  // Processing rejection/POST failure never sends opcode 64 or retries.
+  const normalFetch = sandbox.fetch;
+  for (const [mode, response] of [
+    ['processing', {status: 200, headers: headers(), text: async () => '{}'}],
+    ['partial', {status: 201, headers: headers(), text: async () => '{}'}],
+    ['rejected', {status: 200, headers: headers(), text: async () => '{"error_code":42}'}]
+  ]) {
+    sandbox.fetch = async () => response;
+    const count = sentOf(64).length;
+    const done = relay.sendMedia('-2001', 'video', 'Vg==', '', 'v.mp4', 'video/mp4');
+    const rejected = assert.rejects(done, /video upload failed/);
+    const reg = sentOf(82).at(-1);
+    emit(1, reg.seq, 82, {info: [{url: 'https://upload.example/v', videoId: 9007199254740993n, token: 'PRIVATE_TOKEN'}]});
+    await tick();
+    // Processing notification retains the exact wide ID.
+    if (mode === 'processing') emit(0, 0, 136, {videoId: 9007199254740993n, error: 'PRIVATE_PROCESSING_ERROR'});
+    await rejected;
+    assert.equal(sentOf(64).length, count);
+    assert.deepEqual(sentOf(82).at(-1), reg, 'no registration retry');
+  }
+  // A processing push can beat the HTTP response; both must complete.
+  let releasePost;
+  sandbox.fetch = () => new Promise(resolve => { releasePost = resolve; });
+  const earlyCount = sentOf(64).length;
+  const early = relay.sendMedia('-2001', 'video', 'Vg==', '', 'v.mp4', 'video/mp4');
+  const earlyReg = sentOf(82).at(-1);
+  const exactId = 9007199254740993n;
+  emit(1, earlyReg.seq, 82, {info: [{url: 'https://upload.example/early', videoId: exactId, token: 'EXACT_TOKEN'}]});
+  await tick();
+  emit(0, 0, 136, {videoId: exactId});
+  await tick();
+  assert.equal(sentOf(64).length, earlyCount, 'processing alone cannot finish POST');
+  releasePost({status: 200, headers: headers(), text: async () => '{}'});
+  await tick();
+  const earlySend = sentOf(64).at(-1);
+  assert.deepEqual({...earlySend.payload.message.attaches[0]}, {_type: 'VIDEO', videoId: exactId, token: 'EXACT_TOKEN'});
+  emit(1, earlySend.seq, 64, {message: {id: 42}});
+  assert.equal(await early, true);
+  sandbox.fetch = normalFetch;
 
   // Native video note (circle) on the other chat: opcode 82 type 1 and a
   // videoType:1 VIDEO attach carrying duration and the default empty wave.
@@ -271,6 +331,41 @@ const tick = () => new Promise(setImmediate);
   const resolved = await relay.resolveAccountMedia('-2001', '401', event.accountMedia[0], 'run-account');
   assert.equal(resolved.url, 'https://media.example/account.jpg');
 
+  // A forwarded account message keeps the outer chat/id for the pair allowlist
+  // and dedupe, but resolves media from the origin chat/message in link.message.
+  const beforeForward = messages().length;
+  const forwardedText = frame('-2001', 421, '');
+  forwardedText.message.link = {type: 'FORWARD', chatId: -2002, chatName: 'Канал',
+    message: {id: 521, text: 'из канала'}};
+  emit(0, 0, 128, forwardedText);
+  await tick();
+  assert.equal(messages().length, beforeForward + 1, 'forwarded account text must be relayed');
+  assert.equal(messages().at(-1).text, 'из канала');
+  assert.equal(messages().at(-1).chat, '-2001');
+  emit(0, 0, 128, forwardedText);
+  await tick();
+  assert.equal(messages().length, beforeForward + 1, 'forwarded account message deduped by outer id');
+
+  const forwardedMedia = frame('-2001', 422, '');
+  forwardedMedia.message.link = {type: 'FORWARD', chatId: -2002,
+    message: {id: 522, text: 'подпись', attaches: [
+      {_type: 'FILE', fileId: 82, name: 'doc.pdf', mimeType: 'application/pdf'}
+    ]}};
+  emit(0, 0, 128, forwardedMedia);
+  const forwardedEvent = messages().at(-1);
+  assert.equal(forwardedEvent.text, 'подпись');
+  assert.equal(forwardedEvent.accountMedia.length, 1);
+  const fileRequestsBefore = sentOf(88).length;
+  const resolvedForwardPromise = relay.resolveAccountMedia('-2001', '422', forwardedEvent.accountMedia[0], 'run-account');
+  await tick();
+  assert.equal(sentOf(88).length, fileRequestsBefore + 1, 'forwarded account file must resolve by id');
+  const forwardedFileRequest = sentOf(88).at(-1);
+  assert.equal(String(forwardedFileRequest.payload.chatId), '-2002', 'account file lookup uses the origin chat');
+  assert.equal(String(forwardedFileRequest.payload.messageId), '522', 'account file lookup uses the origin message id');
+  emit(1, forwardedFileRequest.seq, 88, {url: 'https://media.example/account-forwarded.pdf'});
+  const resolvedForward = await resolvedForwardPromise;
+  assert.equal(resolvedForward.url, 'https://media.example/account-forwarded.pdf');
+
   // The public ANIMOJI fixture establishes an element, not a media URL.
   // Empty native emoji reports a skip. Existing text survives unchanged.
   const beforeNativeEmoji = messages().length;
@@ -298,6 +393,58 @@ const tick = () => new Promise(setImmediate);
   assert.equal(stickerEvent.accountMedia.length, 0);
   assert.ok(!JSON.stringify(stickerEvent).includes('unused.example'));
   assert.equal(sentOf(64).length, beforeEmojiRequests);
+
+  // Account media diagnostics must identify the branch and only allowlisted
+  // protocol errors, including the actual ACK/rejection envelope distinction.
+  for (const [index, kind] of ['photo', 'video', 'videoNote', 'file'].entries()) {
+    const before = received.length;
+    const beforeSends = sentOf(64).length;
+    const done = relay.sendAccountMedia('-2001', kind, photoA, 'PRIVATE_TEXT',
+      'PRIVATE_FILENAME', 'application/octet-stream', 1, 'run-account');
+    const rejected = assert.rejects(done, error => {
+      assert.equal(error.accountSendRejected, true);
+      return /rejected/.test(error.message);
+    });
+    const op = kind === 'photo' ? 80 : kind === 'file' ? 87 : 82;
+    const registration = sentOf(op).at(-1);
+    emit(1, registration.seq, op, op === 80
+      ? {url: 'https://upload.example/photo-diagnostic'}
+      : {info: [{url: 'https://upload.example/diagnostic', videoId: 701,
+          fileId: 702, token: 'PRIVATE_TOKEN'}]});
+    await tick();
+    if (kind === 'file' || kind === 'video') {
+      emit(0, 0, 136, kind === 'file' ? {fileId: 702} : {videoId: 701});
+      await tick();
+    }
+    assert.equal(sentOf(64).length, beforeSends + 1);
+    const send = sentOf(64).at(-1);
+    const errors = ['error.user.restricted.send',
+      'chat.send.msg.no.permission.because.forwardNotAllowed',
+      'comments.channel.send.msg.no.permission.because.blocked', 'service.unavailable'];
+    emit(3, send.seq, 64, {error: errors[index], message: 'PRIVATE_SERVER_TEXT'});
+    await rejected;
+    const diagnostics = received.slice(before).filter(x => x.kind === 'debug' && x.stage === 'media');
+    assert.ok(diagnostics.some(x => x.code === 'accountMedia.' + kind));
+    assert.ok(diagnostics.some(x => x.code === 'mediaSend.' + errors[index]));
+    assert.ok(!JSON.stringify(diagnostics).includes('PRIVATE_'));
+  }
+  for (const cmd of [1, 3]) {
+    const before = received.length;
+    const done = relay.sendAccountMedia('-2002', 'photo', photoB, '', '', '', 0, 'run-account');
+    const rejected = assert.rejects(done, error => {
+      assert.equal(error.accountSendRejected, true);
+      return /rejected/.test(error.message);
+    });
+    const reg = sentOf(80).at(-1);
+    emit(1, reg.seq, 80, {url: 'https://upload.example/photo-unknown'});
+    await tick();
+    const send = sentOf(64).at(-1);
+    emit(cmd, send.seq, 64, {error: 'PRIVATE_UNRECOGNIZED_ERROR', errorCode: 'PRIVATE_CODE'});
+    await rejected;
+    const diagnostics = received.slice(before).filter(x => x.kind === 'debug' && x.stage === 'media');
+    assert.ok(diagnostics.some(x => x.code === (cmd === 1 ? 'mediaSendAckWithError' : 'mediaSendUnknownError')));
+    assert.ok(!JSON.stringify(diagnostics).includes('PRIVATE_'));
+  }
 
   const sendsBeforeMedia = sentOf(64).length;
   const accountFile = relay.sendAccountMedia('-2001', 'file', photoA, '', 'voice.ogg', 'audio/ogg', 0, 'run-account');
@@ -332,32 +479,24 @@ const tick = () => new Promise(setImmediate);
     assert.deepEqual(Buffer.from(uploads.at(-1).value.parts[0]), png);
     emit(1, photo.seq, 64, {message: {id: 500}});
     assert.equal(await pendingPhoto, true);
-    assert.deepEqual(stageCodes().slice(before), ['sendStarted', 'uploadRegistered', 'uploaded', 'attachBuilt', 'sendAccepted']);
+    assert.deepEqual(stageCodes().slice(before), ['sendStarted', 'accountMedia.photo', 'uploadRegistered', 'uploaded', 'attachBuilt', 'sendAccepted']);
 
     for (const [index, name] of ['animated.gif', 'vector.gif', 'video.gif'].entries()) {
       const expected = read(name);
-      const fileId = 501 + index;
-      const path = 'https://upload.example/sticker-file-' + index;
-      const count = sentOf(64).length;
-      const pendingFile = relay.sendAccountMedia('-2002', 'file', expected.toString('base64'),
+      const pendingGIF = relay.sendAccountMedia('-2002', 'photo', expected.toString('base64'),
         '', 'sticker.gif', 'image/gif', 0, 'run-account');
-      const registerFile = sentOf(87).at(-1);
-      assert.equal(registerFile.payload.length, expected.length);
-      emit(1, registerFile.seq, 87, {info: [{fileId, url: path}]});
-      await tick();
-      assert.equal(sentOf(64).length, count);
-      const post = fetchCalls.find(call => call.url === path);
-      assert.equal(post.options.headers['Content-Type'], 'image/gif');
-      assert.deepEqual(Buffer.from(post.options.body), expected);
-      emit(0, 0, 136, {fileId});
+      const register = sentOf(80).at(-1);
+      emit(1, register.seq, 80, {url: 'https://upload.example/sticker-photo-' + index});
       await tick();
       const send = sentOf(64).at(-1);
       assert.equal(send.payload.chatId, -2002);
-      assert.deepEqual({...send.payload.message.attaches[0]}, {_type: 'FILE', fileId});
+      assert.equal(send.payload.message.attaches[0]._type, 'PHOTO');
+      assert.equal(uploads.at(-1).value.type, 'image/gif');
+      assert.deepEqual(Buffer.from(uploads.at(-1).value.parts[0]), expected);
       emit(1, send.seq, 64, {message: {id: 510 + index}});
-      assert.equal(await pendingFile, true);
+      assert.equal(await pendingGIF, true);
     }
-    console.log('Converted PNG and three GIFs reached confirmed synthetic MAX PHOTO / FILE sends.');
+    console.log('Converted PNG and three GIFs reached confirmed synthetic MAX PHOTO sends.');
   }
   assert.equal(relay.configureAccount([], null), true);
   await assert.rejects(relay.sendAccount('-2003', 'stopped', 'run-account'), /offline/);

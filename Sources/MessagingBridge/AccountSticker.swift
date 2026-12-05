@@ -5,7 +5,7 @@ import TelegramAccountCore
 import UniformTypeIdentifiers
 
 enum AccountStickerError: Error, Equatable {
-    case converterUnavailable, animatedWebP, invalidImage, inputLimit, dimensions, timeout, fileRead
+    case converterUnavailable, animatedWebP, invalidImage, inputLimit, dimensions, timeout, fileRead, unsupportedFeatures, conversionFailed
 }
 
 enum AccountSticker {
@@ -82,7 +82,7 @@ enum AccountSticker {
             defer { lease.release() }
             guard let output = lease.url else { throw BridgeMediaError.unavailable }
             let bytes = try gif(format: format, input: file.url, output: output, tools: tools)
-            return .init(kind: .file, bytes: bytes, name: "sticker.gif", mime: "image/gif")
+            return .init(kind: .photo, bytes: bytes, name: "sticker.gif", mime: "image/gif")
         }
     }
 
@@ -124,7 +124,12 @@ enum AccountSticker {
         if process.terminationReason == .uncaughtSignal, process.terminationStatus == SIGXCPU {
             throw AccountStickerError.timeout
         }
-        guard process.terminationStatus == 0 else { throw AccountStickerError.invalidImage }
+        if format == .tgs, process.terminationReason == .exit, process.terminationStatus == 2 {
+            throw AccountStickerError.unsupportedFeatures
+        }
+        guard process.terminationReason == .exit, process.terminationStatus == 0 else {
+            throw AccountStickerError.conversionFailed
+        }
         let handle = try FileHandle(forReadingFrom: output)
         defer { try? handle.close() }
         let bytes = try handle.read(upToCount: outputLimit + 1) ?? Data()

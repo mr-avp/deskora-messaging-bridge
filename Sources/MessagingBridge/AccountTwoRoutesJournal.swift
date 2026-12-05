@@ -244,6 +244,8 @@ final class AccountTwoRoutesJournal: ObservableObject {
         case timeout
         case skippedMedia
         case skippedAnimatedSticker
+        case skippedStickerUnsupported
+        case skippedStickerConversion
         case skippedStickerInvalid
         case skippedStickerTimeout
         case skippedStickerRead
@@ -262,6 +264,8 @@ final class AccountTwoRoutesJournal: ObservableObject {
             case .timeout: return L10n.text("send_timed_out")
             case .skippedMedia: return L10n.text("skipped_media")
             case .skippedAnimatedSticker: return L10n.text("skipped_unsupported_animated_sticker")
+            case .skippedStickerUnsupported: return L10n.text("sticker_unsupported_features")
+            case .skippedStickerConversion: return L10n.text("sticker_conversion_failed")
             case .skippedStickerInvalid: return L10n.text("skipped_invalid_sticker")
             case .skippedStickerTimeout: return L10n.text("skipped_sticker_preparation_timed_out")
             case .skippedStickerRead: return L10n.text("skipped_could_not_read_sticker")
@@ -276,6 +280,35 @@ final class AccountTwoRoutesJournal: ObservableObject {
         }
     }
 
+    enum StickerFormat: String { case webp, webm, tgs, unknown
+        init(mime: String) {
+            switch mime {
+            case "image/webp": self = .webp
+            case "video/webm": self = .webm
+            case "application/x-tgsticker": self = .tgs
+            default: self = .unknown
+            }
+        }
+    }
+    enum StickerFailure: String {
+        case unavailable, animated, invalid, limit, dimensions, timeout, read, unsupported, helperRejected, other
+        init(error: Error) {
+            guard let error = error as? AccountStickerError else { self = .other; return }
+            switch error {
+            case .converterUnavailable: self = .unavailable
+            case .animatedWebP: self = .animated
+            case .invalidImage: self = .invalid
+            case .inputLimit: self = .limit
+            case .dimensions: self = .dimensions
+            case .timeout: self = .timeout
+            case .fileRead: self = .read
+            case .unsupportedFeatures: self = .unsupported
+            case .conversionFailed: self = .helperRejected
+            }
+        }
+    }
+    enum StickerStep: String { case validation, download, conversion }
+
     enum Event: Codable, Equatable, Hashable {
         case appAccountModeStart
         case startRequested
@@ -288,6 +321,7 @@ final class AccountTwoRoutesJournal: ObservableObject {
         case maxStateChanged(MAXState)
         case maxMediaStage(RelayStage)
         case recovery(Recovery)
+        case stickerDiagnostic(route: Route, format: StickerFormat, step: StickerStep, failure: StickerFailure)
         case routeSend(route: Route, direction: Direction, result: SendResult)
         /// Safe sink for anything unrecognised: never carries raw input.
         case unknown
@@ -305,6 +339,8 @@ final class AccountTwoRoutesJournal: ObservableObject {
             case .maxStateChanged(let state): return state.displayText
             case .maxMediaStage(let stage): return L10n.text("max_attachment_1", stage.title)
             case .recovery(let kind): return kind.displayText
+            case .stickerDiagnostic(let route, let format, let step, let failure):
+                return "\(route.label) · Telegram → MAX · \(format.rawValue) · \(step.rawValue) · \(failure.rawValue)"
             case .routeSend(let route, let direction, let result):
                 return L10n.text("journal.route.result", route.label, direction.title, result.displayText)
             case .unknown: return L10n.text("unknown_event_details_hidden")
@@ -324,6 +360,8 @@ final class AccountTwoRoutesJournal: ObservableObject {
             case .maxStateChanged(let state): return "maxState.\(state.rawValue)"
             case .maxMediaStage(let stage): return "maxMediaStage.\(stage.rawValue)"
             case .recovery(let kind): return "recovery.\(kind.rawValue)"
+            case .stickerDiagnostic(let route, let format, let step, let failure):
+                return "stickerDiagnostic.\(route.rawValue).\(format.rawValue).\(step.rawValue).\(failure.rawValue)"
             case .routeSend(let route, let direction, let result):
                 return "routeSend.\(route.rawValue).\(direction.rawValue).\(result.rawValue)"
             case .unknown: return "unknown"
@@ -368,6 +406,14 @@ final class AccountTwoRoutesJournal: ObservableObject {
             }
             if let value = suffix("recovery.") {
                 return .recovery(Recovery(rawValue: value) ?? .blocked)
+            }
+            if let value = suffix("stickerDiagnostic.") {
+                let parts = value.split(separator: ".", omittingEmptySubsequences: false)
+                guard parts.count == 4, let route = Route(rawValue: String(parts[0])),
+                      let format = StickerFormat(rawValue: String(parts[1])),
+                      let step = StickerStep(rawValue: String(parts[2])),
+                      let failure = StickerFailure(rawValue: String(parts[3])) else { return .unknown }
+                return .stickerDiagnostic(route: route, format: format, step: step, failure: failure)
             }
             if let value = suffix("routeSend.") {
                 let parts = value.split(separator: ".", omittingEmptySubsequences: false)

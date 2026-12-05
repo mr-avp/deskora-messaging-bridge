@@ -59,7 +59,7 @@ struct AccountPair: Identifiable, Codable, Hashable {
 }
 
 /// Общий ключ для существующего каталога TDLib v2.
-private enum AccountKeychain {
+enum AccountKeychain {
     static let service = AccountSessionV2.keychainService
     static let account = AccountSessionV2.keychainAccount
 
@@ -1119,6 +1119,12 @@ final class AccountTwoRouteBridge: ObservableObject {
             case .converterUnavailable:
                 reason = L10n.text("the_sticker_converter_is_unavailable_in_this")
                 result = .skippedAnimatedSticker
+            case .unsupportedFeatures:
+                reason = L10n.text("sticker_unsupported_features")
+                result = .skippedStickerUnsupported
+            case .conversionFailed:
+                reason = L10n.text("sticker_conversion_failed")
+                result = .skippedStickerConversion
             case .animatedWebP, .invalidImage:
                 reason = L10n.text("the_decoder_could_not_produce_an_image")
                 result = .skippedStickerInvalid
@@ -1261,6 +1267,16 @@ final class AccountTwoRouteBridge: ObservableObject {
                             }
                         } catch {
                             guard self.run == run, !Task.isCancelled else { return }
+                            if format != nil {
+                                let step: AccountTwoRoutesJournal.StickerStep
+                                switch stage {
+                                case .download: step = .download
+                                case .conversion: step = .conversion
+                                default: step = .validation
+                                }
+                                self.note(.stickerDiagnostic(route: Self.route(index),
+                                    format: .init(mime: media.mime), step: step, failure: .init(error: error)), level: .warning)
+                            }
                             let context = format.map { stickerStatus($0, stage) + " — " } ?? ""
                             self.skipMedia(index: index, error: error, direction: .toMAX, context: context)
                             if !caption.isEmpty, media.kind != .sticker || hasText {
@@ -1276,8 +1292,6 @@ final class AccountTwoRouteBridge: ObservableObject {
                     }
                 } catch {
                     guard self.run == run else { return }
-                    state.toMAXFailed = true
-                    state.toMAX.removeAll()
                     let context = stickerSendStatus.map { $0 + " — " } ?? ""
                     self.routeStatus[index] = L10n.text("route_1_2_could_not_send_to", Self.route(index).label, context)
                     // Only a typed system timeout is classified; raw error text
@@ -1285,6 +1299,13 @@ final class AccountTwoRouteBridge: ObservableObject {
                     let timedOut = (error as? URLError)?.code == .timedOut
                     self.note(.routeSend(route: Self.route(index), direction: .toMAX,
                                          result: timedOut ? .timeout : .failure), level: .warning)
+                    // A confirmed rejection affects this item only. It has already
+                    // been removed; never retry it or resend its caption separately.
+                    if error is MaxWeb.AccountSendError, !Task.isCancelled { continue }
+                    // WebKit/offline/timeout errors may have delivered the item.
+                    // Retain the conservative stop for an uncertain outcome.
+                    state.toMAXFailed = true
+                    state.toMAX.removeAll()
                     return
                 }
                 guard self.run == run else { return }

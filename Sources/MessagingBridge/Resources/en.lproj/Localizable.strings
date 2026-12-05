@@ -655,3 +655,24 @@
 "webm_and_tgs_stickers_animated_webp_and" = "The bridge skips unsupported stickers and native MAX emoji and records the reason in the journal. It forwards plain text and Unicode emoji.";
 "websocket_skipped_1" = "WebSocket skipped: %1$@";
 "window" = "Window";
+
+// Content-free account media send diagnostics.
+"relay_stage.accountMedia.photo" = "attachment type: photo";
+"relay_stage.accountMedia.video" = "attachment type: video";
+"relay_stage.accountMedia.videoNote" = "attachment type: video note";
+"relay_stage.accountMedia.file" = "attachment type: file";
+"relay_stage.mediaSendAckWithError" = "send acknowledgement contains an error";
+"relay_stage.mediaSendUnknownError" = "unrecognized media send error";
+"relay_stage.mediaSend.error.user.restricted.send" = "MAX restricted user sending";
+"relay_stage.mediaSend.chat.send.msg.no.permission.because.forwardNotAllowed" = "MAX disallowed forwarding to chat";
+"relay_stage.mediaSend.comments.channel.send.msg.no.permission.because.blocked" = "MAX blocked comment sending";
+"relay_stage.mediaSend.service.unavailable" = "MAX service unavailable";
+
+"relay_stage.videoPostIncomplete" = "Video upload incomplete";
+"relay_stage.videoPostRejected" = "Video upload rejected";
+"relay_stage.videoProcessingConfirmed" = "Video processing confirmed";
+"relay_stage.videoProcessingRejected" = "Video processing rejected";
+"relay_stage.videoProcessingTimeout" = "Video processing timed out";
+
+"sticker_unsupported_features" = "Sticker uses unsupported features; sending skipped";
+"sticker_conversion_failed" = "Sticker conversion failed; sending skipped";

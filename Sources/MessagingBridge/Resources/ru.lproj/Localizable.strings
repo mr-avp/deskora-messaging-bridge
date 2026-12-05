@@ -655,3 +655,24 @@
 "webm_and_tgs_stickers_animated_webp_and" = "Неподдерживаемые стикеры и нативные эмодзи MAX пропускаются. Причина указывается в журнале. Обычный текст и Unicode-эмодзи передаются.";
 "websocket_skipped_1" = "WebSocket пропущен: %1$@";
 "window" = "Окно";
+
+// Content-free account media send diagnostics.
+"relay_stage.accountMedia.photo" = "тип вложения: фото";
+"relay_stage.accountMedia.video" = "тип вложения: видео";
+"relay_stage.accountMedia.videoNote" = "тип вложения: кружок";
+"relay_stage.accountMedia.file" = "тип вложения: файл";
+"relay_stage.mediaSendAckWithError" = "ответ отправки содержит ошибку";
+"relay_stage.mediaSendUnknownError" = "нераспознанная ошибка отправки вложения";
+"relay_stage.mediaSend.error.user.restricted.send" = "MAX ограничил отправку пользователю";
+"relay_stage.mediaSend.chat.send.msg.no.permission.because.forwardNotAllowed" = "MAX запретил пересылку в чат";
+"relay_stage.mediaSend.comments.channel.send.msg.no.permission.because.blocked" = "MAX заблокировал отправку комментария";
+"relay_stage.mediaSend.service.unavailable" = "сервис MAX недоступен";
+
+"relay_stage.videoPostIncomplete" = "Видео загружено не полностью";
+"relay_stage.videoPostRejected" = "Загрузка видео отклонена";
+"relay_stage.videoProcessingConfirmed" = "Обработка видео подтверждена";
+"relay_stage.videoProcessingRejected" = "Обработка видео отклонена";
+"relay_stage.videoProcessingTimeout" = "Истекло время обработки видео";
+
+"sticker_unsupported_features" = "Стикер содержит неподдерживаемые возможности; отправка пропущена";
+"sticker_conversion_failed" = "Не удалось конвертировать стикер; отправка пропущена";
