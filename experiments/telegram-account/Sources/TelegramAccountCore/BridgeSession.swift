@@ -153,6 +153,13 @@ public final class BridgeSession {
         bundle.bundleURL.appendingPathComponent("Contents/Frameworks/libtdjson.dylib")
     }
 
+    /// Must be set before start; isolated launcher has no route/send UI.
+    public func prepareStickerDiagnostic() { controller.queue.sync { controller.stickerDiagnosticOnly = true } }
+    public func readAllowlistedSticker() async -> Data? {
+        await withCheckedContinuation { continuation in
+            controller.readAllowlistedSticker { continuation.resume(returning: $0) }
+        }
+    }
     public func start() { controller.start() }
     public func stop() { controller.stop() }
 
