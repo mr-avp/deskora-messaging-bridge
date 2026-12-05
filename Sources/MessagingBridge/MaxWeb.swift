@@ -56,6 +56,7 @@ enum MaxNavigationFailure: String {
     }
     private var documentGeneration = UUID().uuidString
     private weak var relayController: WKUserContentController?
+    weak var stickerDiagnostic: StickerSessionDiagnostic?
     weak var audioObservation: MaxAudioObservation?
     weak var groupObservation: MaxGroupObservation?
     var websiteDataStore: WKWebsiteDataStore { .default() }
@@ -65,7 +66,7 @@ enum MaxNavigationFailure: String {
         config.userContentController.add(self, name: "relay")
         relayController = config.userContentController
         installRelayScript(in: config.userContentController)
-        let observing = audioObservation != nil || groupObservation != nil
+        let observing = audioObservation != nil || groupObservation != nil || stickerDiagnostic != nil
         let web = WKWebView(frame: .zero, configuration: config)
         web.navigationDelegate = self
         if #available(macOS 13.3, *), !observing { web.isInspectable = true }
@@ -73,7 +74,9 @@ enum MaxNavigationFailure: String {
     }()
     private func installRelayScript(in controller: WKUserContentController) {
         let source: String
-        if audioObservation != nil {
+        if stickerDiagnostic != nil {
+            source = "{ const bridgeStickerDiagnostic = true; \(Self.script) }"
+        } else if audioObservation != nil {
             source = "{ const bridgeObserveMaxAudio = true; \(Self.script) }"
         } else if groupObservation != nil {
             source = Self.groupObservationScript
@@ -136,6 +139,10 @@ enum MaxNavigationFailure: String {
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
         guard !accountGroupDiscovery || !contentProcessTerminated else { return }
         guard message.frameInfo.isMainFrame, message.frameInfo.securityOrigin.host == "web.max.ru", let body = message.body as? [String: Any] else { return }
+        if let stickerDiagnostic {
+            if message.frameInfo.securityOrigin.protocol == "https" { stickerDiagnostic.receive(body) }
+            return
+        }
         if let audioObservation {
             if message.frameInfo.securityOrigin.protocol == "https" { audioObservation.receive(body) }
             return
@@ -253,10 +260,17 @@ enum MaxNavigationFailure: String {
 
     func sendAccount(chat: String, text: String, run: UUID) async throws {
         let accepted = try await view.callAsyncJavaScript(
-            "return await window.familyRelay.sendAccount(chat, text, run);",
+            """
+            try { return await window.familyRelay.sendAccount(chat, text, run); }
+            catch (error) {
+              if (error?.accountSendRejected === true) return "rejected";
+              throw error;
+            }
+            """,
             arguments: ["chat": chat, "text": text, "run": run.uuidString],
             in: nil, contentWorld: .page
         )
+        if accepted as? String == "rejected" { throw AccountSendError.rejected }
         guard accepted as? Bool == true else { throw RelayError.configuration }
     }
 
@@ -274,14 +288,23 @@ enum MaxNavigationFailure: String {
         return AccountMAXAttachment(source: source, videoNote: item["videoNote"] as? Bool == true, duration: duration)
     }
 
+    enum AccountSendError: Error { case rejected }
+
     func sendAccountMedia(chat: String, kind: MaxMediaKind, data: Data, text: String,
                           fileName: String, mime: String, duration: Int, run: UUID) async throws {
         let accepted = try await view.callAsyncJavaScript(
-            "return await window.familyRelay.sendAccountMedia(chat, kind, base64, text, fileName, mime, duration, run);",
+            """
+            try { return await window.familyRelay.sendAccountMedia(chat, kind, base64, text, fileName, mime, duration, run); }
+            catch (error) {
+              if (error?.accountSendRejected === true) return "rejected";
+              throw error;
+            }
+            """,
             arguments: ["chat": chat, "kind": kind.rawValue, "base64": data.base64EncodedString(), "text": text,
                         "fileName": fileName, "mime": mime, "duration": duration, "run": run.uuidString],
             in: nil, contentWorld: .page
         )
+        if accepted as? String == "rejected" { throw AccountSendError.rejected }
         guard accepted as? Bool == true else { throw RelayError.configuration }
     }
 
@@ -406,7 +429,7 @@ enum MaxNavigationFailure: String {
     }
 
     static let script = #"""
-    (() => {
+(() => {
       if (location.hostname !== 'web.max.ru') return;
       const documentGeneration = typeof bridgeDocumentGeneration === 'undefined' ? null : bridgeDocumentGeneration;
       const emitToHost = x => {
@@ -636,6 +659,132 @@ enum MaxNavigationFailure: String {
         out[7] = (body.length >>> 16) & 255; out[8] = (body.length >>> 8) & 255; out[9] = body.length & 255;
         out.set(body, 10);
         return out;
+      }
+
+      if (typeof bridgeStickerDiagnostic !== 'undefined' && bridgeStickerDiagnostic) {
+        const deadline = performance.now() + 85000;
+        const link = '/c/-81679480342664/AaJC7IwnP0w';
+        let attempted = false, done = false, pending = null, resolverSent = false;
+        // Host grants once per process, including document reloads. No user-configurable target.
+        window.resolveAllowlistedSticker = () => {
+          if (resolverSent || done || !pending || performance.now() >= deadline || pending.socket.readyState !== 1) return;
+          resolverSent = true;
+          Native.prototype.send.call(pending.socket, makeFrame(0, pending.seq, 89, {link}));
+          status('RESOLVER_SENT');
+        };
+        const status = code => post({kind:'sticker-diagnostic-status', code});
+        const finish = code => { done = true; pending = null; status(code); };
+        const timer = setTimeout(() => { if (!done) finish('EXPIRED'); }, 85000);
+        const fields = ['url','mp4Url','videoUrl','firstUrl','previewUrl','lottieUrl',
+          'stickerToken','stickerId','width','height','stickerType'];
+        const protectedObject = value => value && (
+          ['isProtected','protected','noForward','forwardRestricted'].some(k =>
+            value[k] !== undefined && value[k] !== false) || value.canBeForwarded === false ||
+          value.canBeSaved === false || (value.options?.DISABLE_FORWARD !== undefined &&
+            value.options.DISABLE_FORWARD !== false));
+        const inspect = async (socket, raw) => {
+          if (done || performance.now() >= deadline) return;
+          const bytes = toU8(raw);
+          if (!bytes || bytes.length < 10 || bytes.length > 1048576 ||
+              bytes.length * Math.max(1, bytes[6]) > 8388608) return;
+          const frame = parseFrame(bytes);
+          if (!frame || frame.error || frame.ver !== 10 || bytes.length !== 10 + frame.len) return;
+          if (!attempted && socket.readyState === 1 && frame.cmd === 1 &&
+              [19,23].includes(frame.opcode) && socket.handshakes.get(frame.seq) === frame.opcode) {
+            attempted = true; // No retry on close, rejection, timeout or another socket.
+            let seq = -32760;
+            while (socket.handshakes.has(seq)) seq++;
+            pending = {socket, seq};
+            post({kind:'sticker-diagnostic-ready'});
+            return;
+          }
+          if (!resolverSent || !pending || pending.socket !== socket || frame.seq !== pending.seq || frame.opcode !== 89) return;
+          if (frame.cmd !== 1) { if (frame.cmd === 3) finish('RESOLVER_REJECTED'); return; }
+          pending = null;
+          const payload = frame.payload, chat = payload?.chat, message = payload?.message;
+          if (!chat || String(chat.id) !== '-81679480342664' || !message ||
+              (message.chatId !== undefined && String(message.chatId) !== '-81679480342664')) {
+            finish('TARGET_REJECTED'); return;
+          }
+          // Opaque link is resolved by 89, never compared with the returned wire ID.
+          if (protectedObject(payload) || protectedObject(chat) || protectedObject(message) ||
+              protectedObject(payload.post) || message.link?.type === 'FORWARD' || payload.post ||
+              (chat.type === 'DIALOG' && chat.contact?.flags !== undefined &&
+                (!Number.isSafeInteger(chat.contact.flags) || (chat.contact.flags & 32)))) {
+            finish('PROTECTED'); return;
+          }
+          const attaches = message.attaches || message.attachments;
+          const attach = Array.isArray(attaches) && attaches.find(a => a?._type === 'STICKER');
+          if (!attach) { finish('NO_STICKER'); return; }
+          const shape = {};
+          for (const key of fields) {
+            if (!Object.hasOwn(attach, key)) continue;
+            const value = attach[key];
+            shape[key] = {type: value === null ? 'null' : Array.isArray(value) ? 'array' :
+              typeof value === 'object' ? 'map' : typeof value};
+            if (key === 'stickerType' && ['STATIC','LIVE','LOTTIE'].includes(value)) shape[key].enum = value;
+          }
+          post({kind:'sticker-diagnostic-shape', fields:shape});
+          // Only original animation assets, then url. Never use previews or resolve IDs.
+          const asset = ['lottieUrl','mp4Url','videoUrl','url'].map(k => attach[k])
+            .find(v => typeof v === 'string' && v.length);
+          let url;
+          try { url = new URL(asset); } catch (_) { finish('NO_ALLOWED_ASSET'); return; }
+          if (url.protocol !== 'https:' || url.username || url.password || url.port || !allowed(url.hostname)) {
+            finish('NO_ALLOWED_ASSET'); return;
+          }
+          const controller = new AbortController();
+          const downloadTimer = setTimeout(() => controller.abort(), Math.min(15000, deadline - performance.now()));
+          try {
+            const response = await fetch(url.href, {method:'GET', credentials:'omit', redirect:'error', signal:controller.signal});
+            if (!response.ok || !response.body) { finish('DOWNLOAD_FAILED'); return; }
+            const reader = response.body.getReader(), chunks = [];
+            let count = 0;
+            for (;;) {
+              const {done: ended, value} = await reader.read();
+              if (done || performance.now() >= deadline) { await reader.cancel(); return; }
+              if (ended) break;
+              count += value.length;
+              if (count > 8388608) { await reader.cancel(); finish('SIZE_LIMIT'); return; }
+              chunks.push(value);
+            }
+            if (!count) { finish('DOWNLOAD_FAILED'); return; }
+            let binary = '';
+            for (const chunk of chunks) for (const byte of chunk) binary += String.fromCharCode(byte);
+            post({kind:'sticker-diagnostic', sample:btoa(binary)});
+            finish('CAPTURED');
+          } catch (_) { if (!done) finish('DOWNLOAD_FAILED'); }
+          finally { clearTimeout(downloadTimer); clearTimeout(timer); }
+        };
+        window.WebSocket = class extends Native {
+          constructor(...args) {
+            super(...args);
+            let url;
+            try { url = new URL(String(args[0])); } catch (_) { return; }
+            if (url.protocol !== 'wss:' || !allowed(url.hostname)) return;
+            this.diagnosticAllowed = true;
+            this.handshakes = new Map();
+            this.addEventListener('message', event => {
+              if (typeof Blob !== 'undefined' && event.data instanceof Blob) {
+                if (event.data.size <= 1048576) event.data.arrayBuffer().then(raw => inspect(this, raw)).catch(() => {});
+              } else { inspect(this, event.data).catch(() => { if (!done) finish('RESOLVER_REJECTED'); }); }
+            });
+            this.addEventListener('close', () => {
+              if (pending?.socket === this) finish('DISCONNECTED');
+            });
+          }
+          send(data) {
+            const bytes = toU8(data);
+            if (done || performance.now() >= deadline || !this.diagnosticAllowed || !bytes ||
+                bytes.length < 10 || bytes.length > 1048576 || bytes[6] !== 0) return;
+            const frame = parseFrame(bytes);
+            if (!frame || frame.error || frame.ver !== 10 || bytes.length !== frame.len + 10 ||
+                frame.cmd !== 0 || ![6,19,23].includes(frame.opcode)) return;
+            this.handshakes.set(frame.seq, frame.opcode);
+            super.send(data);
+          }
+        };
+        return;
       }
 
       if (typeof bridgeObserveMaxAudio !== 'undefined' && bridgeObserveMaxAudio) {
@@ -956,7 +1105,8 @@ enum MaxNavigationFailure: String {
           const name = asString(attach.name || attach.fileName || attach.filename);
           let mime = asString(attach.mimeType || attach.mime_type || attach.mime);
           if (!mime && gifHint) mime = 'image/gif';
-          const item = {kind: 'video', videoId: videoId.toString(), token: token};
+          const item = {kind: 'video', videoId: videoId.toString(), token: token,
+            chatId: asString(chat), messageId: asString(message && message.id)};
           if (name) item.name = name;
           if (mime) item.mime = mime;
           if (attach.videoType === 1) item.videoNote = '1';
@@ -1000,9 +1150,9 @@ enum MaxNavigationFailure: String {
               const payload = await request(83, {
                 videoId: bigintOrNull(item.videoId),
                 token: item.token,
-                chatId: bigintOrNull(chat),
+                chatId: bigintOrNull(item.chatId || chat),
                 postId: 0n,
-                messageId: bigintOrNull(messageId)
+                messageId: bigintOrNull(item.messageId || messageId)
               }, undefined, undefined, socket);
               const url = urlOf(payload && (payload.MP4_720 || payload.MP4_480 || payload.MP4_360 || payload.MP4_240 || payload.MP4_144 || (!socket && (payload.DASH || payload.HLS || payload.EXTERNAL))));
               if (url) {
@@ -1019,8 +1169,8 @@ enum MaxNavigationFailure: String {
             } else if (item.kind === 'file') {
               const payload = await request(88, {
                 fileId: bigintOrNull(item.fileId),
-                chatId: bigintOrNull(socket ? chat : (item.chatId || chat)),
-                messageId: bigintOrNull(socket ? messageId : (item.messageId || messageId)),
+                chatId: bigintOrNull(item.chatId || chat),
+                messageId: bigintOrNull(item.messageId || messageId),
                 itemType: 'REGULAR'
               }, undefined, undefined, socket);
               const url = urlOf(payload && payload.url);
@@ -1072,12 +1222,18 @@ enum MaxNavigationFailure: String {
           // Keep the rejection reason out of the journal. Only a coarse,
           // fixed category may cross postMessage; never the raw value.
           const err = new Error('rejected');
+          // Only a correlated opcode-64 error confirms this send was rejected.
+          err.accountSendRejected = f.opcode === 64;
           const p = f.payload || {};
           err.safeCategory = (p.error_code !== undefined || p.errorCode !== undefined)
             ? 'WithCode' : (typeof p.error === 'string' ? 'WithError' : 'NoDetail');
           if (pending.kind === 'send-voice') {
             err.voiceStage = f.cmd !== 3 ? 'voiceSendAckWithError'
               : voiceSendErrors.has(p.error) ? 'voiceSend.' + p.error : 'voiceSendUnknownError';
+          }
+          if (pending.kind === 'send-media') {
+            err.mediaStage = f.cmd !== 3 ? 'mediaSendAckWithError'
+              : voiceSendErrors.has(p.error) ? 'mediaSend.' + p.error : 'mediaSendUnknownError';
           }
           pending.reject(err);
         } else pending.resolve(f.payload || {});
@@ -1247,13 +1403,16 @@ enum MaxNavigationFailure: String {
       const fileIDOf = value => typeof value === 'number' && !Number.isSafeInteger(value)
         ? null : bigintOrNull(value);
 
-      const uploadFile = async (socket, fileId, url, headers, bytes, runSignal = null) => {
+      const uploadFile = async (socket, fileId, url, headers, bytes, runSignal = null, mediaKind = 'file') => {
+        if (runSignal?.aborted || socket !== state.socket || socket?.readyState !== 1) throw new Error('offline');
+        const stage = suffix => mediaKind + suffix;
+        fileId = mediaKind + ':' + fileId;
         if (fileUploads.has(fileId)) throw new Error('file upload already pending');
         const controller = new AbortController();
         let timer, cancel;
         const deadline = new Promise((_, reject) => {
           cancel = () => reject(new Error('offline'));
-          timer = setTimeout(() => reject(new Error('fileProcessingTimeout')), 60000);
+          timer = setTimeout(() => reject(new Error(stage('ProcessingTimeout'))), 60000);
         });
         runSignal?.addEventListener('abort', cancel, {once: true});
         // A completion push may arrive while fetch is still reading the POST.
@@ -1267,23 +1426,23 @@ enum MaxNavigationFailure: String {
           const last = lastUploadedByte(response.headers);
           if ((status === 416 && last !== undefined) ||
               ((status === 200 || status === 201) && (last === undefined ? status === 201 : last < bytes.length - 1))) {
-            throw new Error('filePostIncomplete');
+            throw new Error(stage('PostIncomplete'));
           }
           const result = await uploadResult(response);
           if (controller.signal.aborted) return;
-          if (Object.hasOwn(result, 'error_code')) throw new Error('filePostRejected');
+          if (Object.hasOwn(result, 'error_code')) throw new Error(stage('PostRejected'));
           mediaStage('uploaded');
         };
         try {
           await Promise.race([Promise.all([postFile(), processing]), deadline]);
-          mediaStage('fileProcessingConfirmed');
+          mediaStage(stage('ProcessingConfirmed'));
         } catch (error) {
           mediaStage('uploadFailed');
-          if (error?.message === 'filePostIncomplete') mediaStage('filePostIncomplete');
-          if (error?.message === 'filePostRejected') mediaStage('filePostRejected');
-          if (error?.message === 'fileProcessingRejected') mediaStage('fileProcessingRejected');
-          if (error?.message === 'fileProcessingTimeout') mediaStage('fileProcessingTimeout');
-          throw new Error('file upload failed');
+          if (error?.message === stage('PostIncomplete')) mediaStage(stage('PostIncomplete'));
+          if (error?.message === stage('PostRejected')) mediaStage(stage('PostRejected'));
+          if (error?.message === stage('ProcessingRejected')) mediaStage(stage('ProcessingRejected'));
+          if (error?.message === stage('ProcessingTimeout')) mediaStage(stage('ProcessingTimeout'));
+          throw new Error(mediaKind + ' upload failed');
         } finally {
           clearTimeout(timer);
           fileUploads.delete(fileId);
@@ -1353,7 +1512,7 @@ enum MaxNavigationFailure: String {
         if (!Number.isSafeInteger(id)) throw new Error('chat');
         const diagnoseVoice = kind === 'voice' && !voiceIDRangeClaimed && voiceIDRangeActive();
         if (diagnoseVoice) voiceIDRangeClaimed = true;
-        const fileSocket = kind === 'file' ? state.socket : null;
+        const fileSocket = ['file', 'video'].includes(kind) ? (socket || state.socket) : null;
         const currentFileRun = fileRun;
         const bytes = bytesFromBase64(base64);
         const type = asString(mime) || mimeOf(fileName);
@@ -1378,7 +1537,7 @@ enum MaxNavigationFailure: String {
         } else if (kind === 'video') {
           const ack = await mediaRequest(82, {count: 1}, 'upload-url');
           const info = ack && Array.isArray(ack.info) ? ack.info[0] : null;
-          const videoId = info ? bigintOrNull(info.videoId) : null;
+          const videoId = info ? fileIDOf(info.videoId) : null;
           if (!info || !info.url || !info.token || videoId === null) throw new Error('upload info');
           mediaStage('uploadRegistered');
           const headers = {
@@ -1386,12 +1545,12 @@ enum MaxNavigationFailure: String {
             'Content-Disposition': 'attachment; filename=' + encodeURIComponent(fileName || 'video.mp4'),
             'Content-Range': 'bytes 0-' + (bytes.length - 1) + '/' + bytes.length
           };
-          const response = await upload(info.url, {method: 'POST', headers: headers, body: bytes});
-          if (response.status !== 200 && response.status !== 201) mediaStage('uploadFailed');
-          const uploaded = await uploadResult(response);
-          mediaStage('uploaded');
+          // Official tH uploader waits for opcode 136 before serializing TM.
+          // Register the waiter before POST so an early processing push is retained.
+          await uploadFile(fileSocket, videoId, info.url, headers, bytes, signal, 'video');
+          validateRun();
+          if (currentFileRun !== fileRun || fileSocket !== state.socket) throw new Error('offline');
           attach = {_type: 'VIDEO', videoId: videoId, token: String(info.token)};
-          if (uploaded && uploaded.thumbhash) attach.thumbhash = bytesFromBase64(uploaded.thumbhash);
         } else if (kind === 'videoNote') {
           // Experimental native MAX circle ("видеосообщение"). The official
           // web client registers a video-message upload (opcode 82, type 1)
@@ -1516,6 +1675,7 @@ enum MaxNavigationFailure: String {
               mediaStage(category === 'WithCode' ? 'sendRejectedWithCode'
                 : category === 'WithError' ? 'sendRejectedWithError' : 'sendRejectedNoDetail');
               if (error && error.voiceStage) mediaStage(error.voiceStage);
+              if (error && error.mediaStage) mediaStage(error.mediaStage);
             }
             throw error;
           });
@@ -1530,6 +1690,8 @@ enum MaxNavigationFailure: String {
         accountUploads.add(controller);
         const timer = setTimeout(() => controller.abort(), 95000);
         mediaStage('sendStarted');
+        // kind has passed the fixed account allowlist above; no user metadata.
+        mediaStage('accountMedia.' + kind);
         try {
           return await state.sendMedia(chat, kind, base64, text, fileName, mime, duration, run, controller.signal);
         } catch (error) {
@@ -1556,35 +1718,50 @@ enum MaxNavigationFailure: String {
         if (state.seen.size > 5000) state.seen.clear();
         const time = Number(m.time);
         if (!Number.isFinite(time) || time < state.since) return;
-        const text = asString(m.text || m.caption || '');
+        const ownText = asString(m.text || m.caption || '');
+        const ownRaw = Array.isArray(m.attaches) ? m.attaches : (Array.isArray(m.attachments) ? m.attachments : []);
+        const ownElements = Array.isArray(m.elements) ? m.elements : [];
+        // A forwarded message can carry only the origin in the outer message:
+        // the text and attachments live in link.message (FORWARD). Fall back
+        // to that payload when the outer message has no content of its own.
+        const forwarded = m.link && m.link.type === 'FORWARD'
+          && m.link.message && typeof m.link.message === 'object' ? m.link.message : null;
+        const source = forwarded && !ownText && !ownRaw.length && !ownElements.length ? forwarded : m;
+        const text = asString(source.text || source.caption || '');
         if (text.includes(marker) || text.includes('\u2063семейный-мост\u2063')) return;
-        const raw = Array.isArray(m.attaches) ? m.attaches : (Array.isArray(m.attachments) ? m.attachments : []);
+        const raw = Array.isArray(source.attaches) ? source.attaches : (Array.isArray(source.attachments) ? source.attachments : []);
+        const elements = Array.isArray(source.elements) ? source.elements : [];
+        // Media in a forward belongs to the origin chat/message, not to the
+        // connected chat where the forward was posted.
+        const mediaChat = source === m ? chat : (asString(m.link.chatId) || chat);
+        const mediaMessage = source === m ? m : source;
+        const senderSource = m.sender != null ? m : (mediaMessage.sender != null ? mediaMessage : m);
         if (accountRun) {
           // The public ANIMOJI fixture establishes the element tag, but does
           // not establish a downloadable asset. Only send a fixed status and
           // the message's existing plain text to the host.
-          const unsupportedNativeEmoji = Array.isArray(m.elements) && m.elements.some(e => e?.type === 'ANIMOJI');
+          const unsupportedNativeEmoji = elements.some(e => e?.type === 'ANIMOJI');
           if (text || raw.length || unsupportedNativeEmoji) {
-            const accountMedia = raw.slice(0, 8).map(a => mediaFromAttach(a, m, chat)).filter(Boolean);
+            const accountMedia = raw.slice(0, 8).map(a => mediaFromAttach(a, mediaMessage, mediaChat)).filter(Boolean);
             const unsupportedNativeSticker = raw.some(a => a?._type === 'STICKER');
-            post({kind:'message', accountRun, chat, id, sender:senderName(m), text,
+            post({kind:'message', accountRun, chat, id, sender:senderName(senderSource), text,
                   hasMedia:raw.length > 0 || unsupportedNativeEmoji, accountMedia, unsupportedNativeEmoji, unsupportedNativeSticker,
                   unsupportedMedia:unsupportedNativeEmoji || accountMedia.length !== raw.length});
           }
           return;
         }
-        const rawMedia = raw.map(a => mediaFromAttach(a, m, chat)).filter(Boolean);
+        const rawMedia = raw.map(a => mediaFromAttach(a, mediaMessage, mediaChat)).filter(Boolean);
         if (!text && !rawMedia.length) return;
-        const initialSender = senderName(m);
-        const senderId = asString((m && m.sender && typeof m.sender === 'object')
-          ? (m.sender.id ?? m.sender.userId ?? m.sender.contactId)
-          : m.sender);
+        const initialSender = senderName(senderSource);
+        const senderId = asString((senderSource && senderSource.sender && typeof senderSource.sender === 'object')
+          ? (senderSource.sender.id ?? senderSource.sender.userId ?? senderSource.sender.contactId)
+          : senderSource.sender);
         const proceed = sender => {
           const finish = media => {
             if (!text && !media.length) return;
             post({kind:'message', chat:chat, id:id, sender:sender, text:text, media:media});
           };
-          resolveMedia(rawMedia, chat, id).then(finish).catch(() => {});
+          resolveMedia(rawMedia, mediaChat, mediaMessage && mediaMessage.id).then(finish).catch(() => {});
         };
         if (initialSender === 'Участник MAX' && /^-?\d+$/.test(senderId)) {
           fetchContacts(new Set([senderId])).then(() => proceed(state.contactNames.get(senderId) || initialSender)).catch(() => proceed(initialSender));
@@ -1603,11 +1780,13 @@ enum MaxNavigationFailure: String {
         if (accountGroupDiscovery && f.opcode === 53 && f.seq < 0) return;
         if (f.cmd === 0 && f.opcode === 136) {
           const payload = f.payload;
-          const upload = fileUploads.get(fileIDOf(payload?.fileId));
-          const error = payload?.error;
-          if (upload?.socket === ws && (error === undefined || typeof error === 'string')) {
-            upload.finish(error ? 'fileProcessingRejected' : '');
-            return;
+          for (const kind of ['file', 'video']) {
+            const id = fileIDOf(payload?.[kind + 'Id']);
+            const upload = id === null ? null : fileUploads.get(kind + ':' + id);
+            const error = payload?.error;
+            if (upload?.socket === ws && (error === undefined || typeof error === 'string')) {
+              upload.finish(error ? kind + 'ProcessingRejected' : '');
+            }
           }
         }
         wire(f, type);

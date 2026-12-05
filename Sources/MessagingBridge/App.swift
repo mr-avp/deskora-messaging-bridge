@@ -51,6 +51,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
+        if StickerSessionDiagnostic.isRequested() {
+            StickerSessionDiagnostic.launch()
+            return
+        }
         if MaxGroupObservation.isRequested() {
             _ = MaxGroupObservation.launch()
             return
@@ -85,11 +89,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
 
     func applicationWillTerminate(_ notification: Notification) {
+        if StickerSessionDiagnostic.isRequested() { return }
         if !Model.shared.accountEnabled { Model.shared.eventLog.record(.appQuit) }
         Model.shared.prepareForTermination()
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if StickerSessionDiagnostic.isRequested() { return false }
         showWindow()
         return false
     }
@@ -106,6 +112,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     func showWindow() {
+        if StickerSessionDiagnostic.isRequested() { return }
         let window = settingsWindow ?? makeSettingsWindow()
         positionOnVisibleScreen(window)
         window.makeKeyAndOrderFront(nil)
@@ -113,6 +120,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     func showWindow(at destination: BridgeWindowDestination) {
+        if StickerSessionDiagnostic.isRequested() { return }
         let model = activeModel
         switch destination {
         case .settings: model.selectedSection = .settings

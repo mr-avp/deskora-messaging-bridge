@@ -16,6 +16,8 @@ enum SessionEvent: Equatable {
 /// Состояние меняется только в одной serial-очереди. `receive` вызывается только из
 /// одного читающего потока: TDLib требует порядок обновлений и запрещает параллельный receive.
 final class SessionController {
+    var stickerDiagnosticOnly = false
+    var stickerDiagnostic: StickerDiagnosticRequest?
     let transport: TDLibTransport
     private let onEvent: (SessionEvent) -> Void
     let queue = DispatchQueue(label: "telegram-account-spike.session")
@@ -493,6 +495,7 @@ final class SessionController {
             consumeGroupPage(update, type: type, extra: extra)
             return
         }
+        if consumeStickerDiagnostic(update) { return }
         if consumeBridgeFileUpdate(update, type: type) { return }
         if consumeBridgeSendUpdate(update, type: type) { return }
         // Correlated sender-name replies use the same @extra mechanism as the
@@ -526,9 +529,10 @@ final class SessionController {
             if step == .ready {
                 filter.clear()
                 gate = SendGate()
-                scheduleMediaMaintenance()
+                if !stickerDiagnosticOnly { scheduleMediaMaintenance() }
             }
         }
+        if stickerDiagnosticOnly { return }
         // Состояние соединения очищается до фиксированного перечисления: вложенные
         // поля (адреса, задержки) не читаются и не показываются.
         if TDJSON.string(update, "@type") == "updateConnectionState",
