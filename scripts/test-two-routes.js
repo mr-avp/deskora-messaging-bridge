@@ -287,8 +287,26 @@ const tick = () => new Promise(setImmediate);
   assert.equal(relay.configureAccount(['-2001'], 'single-account'), true);
   await assert.rejects(relay.sendAccount('-2002', 'outside', 'single-account'), /offline/);
   assert.equal(relay.configureAccount(['-2001', '-2002'], 'two-account'), true);
+  // Positive readiness: page not loading, run/socket authenticated, both
+  // selected groups known. Nothing is sent or read by this probe.
+  assert.equal(relay.accountRoutesReady(['-2001', '-2002'], 'two-account'), true);
+  assert.equal(relay.accountRoutesReady(['-2001', '-2002'], 'stale-run'), false);
+  assert.equal(relay.accountRoutesReady(['-2001', '-2999'], 'two-account'), false);
+  assert.equal(relay.accountRoutesReady([], 'two-account'), false);
   assert.equal(relay.configureAccount(['-2001', '-2002', '-2003'], 'run-account'), true);
   await assert.rejects(relay.sendAccount('-2001', 'stale', 'two-account'), /offline/);
+  // A socket can become unusable before WebKit reports `disconnected`.
+  // The rejected photo must be diagnosable even before upload registration.
+  {
+    const before = stageCodes().length;
+    const requests = socket.sent.length;
+    socket.readyState = 3;
+    await assert.rejects(relay.sendAccountMedia('-2002', 'photo', photoB,
+      'PRIVATE_TEXT', 'PRIVATE_FILENAME', 'image/jpeg', 0, 'run-account'), /offline/);
+    socket.readyState = 1;
+    assert.deepEqual(stageCodes().slice(before), ['sendStarted', 'accountMedia.photo', 'offline', 'failed']);
+    assert.equal(socket.sent.length, requests, 'offline photo must not upload or send');
+  }
   const replies = [];
   const sendAccount = chat => relay.sendAccount(chat, 'synthetic', 'run-account')
     .then(() => replies.push(chat + ' accepted'), () => replies.push(chat + ' rejected'));

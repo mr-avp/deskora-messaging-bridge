@@ -147,6 +147,13 @@ private final class AccountRouteState {
     var seenMAX = Set<String>()
     var toMAXFailed = false
     var toTGFailed = false
+    /// The head of `toMAX` was handed to WebKit but its outcome is unknown.
+    /// It is retained and never sent again automatically; a human must decide.
+    var toMAXHeld = false
+    /// The item currently awaiting a MAX/WebKit result. `invalidateRun`
+    /// re-queues it as held during an automatic reconnect so a terminated
+    /// WebKit call cannot silently lose the message.
+    var maxInFlight: AccountToMAX?
     var maxTask: Task<Void, Never>?
     var tgTask: Task<Void, Never>?
 
@@ -154,6 +161,17 @@ private final class AccountRouteState {
         self.seenMAX = seenMAX
     }
 }
+
+/// Why `startSucceeded` is still withheld. A missing readiness provider (unit
+/// tests, non-WebKit transports) means "ready"; production wires the real
+/// MAX page/socket/group probe.
+enum AccountRouteReadiness: Equatable {
+    case ready
+    case waiting(AccountTwoRoutesJournal.StartPending)
+    case failed
+}
+
+private struct AccountRouteReadinessTimeout: Error {}
 
 /// Bounded single-flight policy for account-only recovery after a transient
 /// MAX transport loss. Delays are short in tests (injected) and capped in
@@ -170,6 +188,52 @@ struct AccountRecoveryPolicy {
     }
 }
 
+/// Bounded auto-resume after any automatic MAX stop (auth loss, transport
+/// disconnect, navigation reset). Unlike free retries, the budget is consumed
+/// only per confirmed authenticated `ready`, never per event: while MAX is
+/// not ready the desire simply waits and does not burn attempts.
+struct MAXResumePolicy {
+    var maxAttempts: Int = 3
+    /// The first attempt already waits this long; later attempts back off.
+    var baseDelay: TimeInterval = 10
+    var maxDelay: TimeInterval = 60
+
+    func delay(forAttempt attempt: Int) -> TimeInterval {
+        guard attempt > 0 else { return 0 }
+        let exponent = Double(min(max(attempt - 1, 0), 16))
+        return min(maxDelay, baseDelay * pow(2, exponent))
+    }
+}
+
+/// Bounded readiness watchdog for an automatic MAX stop. `relay.js` only
+/// reports an authenticated `ready` when the MAX page itself reopens its
+/// inbound WebSocket; if the page's JS world died with the socket the page
+/// never reconnects on its own and the armed resume waits forever. When a
+/// pending work intent and a ready Telegram session exist but no new `ready`
+/// arrives within `readyTimeout`, the page is reloaded through the same
+/// bounded recovery used for a WebKit process crash. It never reloads on a
+/// live `ready`, after a manual stop, in a diagnostic launch or after the
+/// budget is exhausted, and it never duplicates a reload.
+struct MAXPageWatchdogPolicy {
+    /// How long a pending resume may wait for a fresh authenticated `ready`
+    /// before the MAX page's JS world is considered dead.
+    var readyTimeout: TimeInterval = 45
+    /// Hard cap inside `window`; afterwards the bridge refuses and becomes
+    /// visibly blocked instead of reloading forever.
+    var maxReloads: Int = 3
+    var window: TimeInterval = 30 * 60
+}
+
+/// Answer to one watchdog reload request. `busy` means another bounded page
+/// recovery already owns the page and will reload it; `unavailable` means no
+/// automatic reload is possible at all (budget exhausted, sign-in rejected,
+/// diagnostic launch), so the watchdog must stop instead of looping.
+enum MAXPageRecoveryOutcome {
+    case scheduled
+    case busy
+    case unavailable
+}
+
 /// Полностью отдельный от Bot API мост. Один `BridgeSession` = один приёмник
 /// TDLib и отдельные очереди для каждой пары.
 @MainActor
@@ -180,6 +244,15 @@ final class AccountTwoRouteBridge: ObservableObject {
     let journal: AccountTwoRoutesJournal
     var standaloneIsRunning = AccountTwoRoutes.standaloneIsRunning
     var maxReadyProvider: () -> Bool = { false }
+    /// Proves that every MAX route is genuinely open: page committed, the
+    /// account socket authenticated for this run and the selected group known
+    /// to the relay. `nil` keeps the lightweight synthetic/test path. Set by
+    /// `Model` only when it owns a real `MaxWeb`.
+    var maxRouteReadinessProvider: (([String], UUID) async -> AccountRouteReadiness)?
+    /// Bounded wait before a start is reported as failed instead of success.
+    /// Tests shorten both values.
+    var routeReadinessTimeout: TimeInterval = 15
+    var routeReadinessPollInterval: TimeInterval = 0.2
 
     private(set) var enabled: Bool
     @Published private(set) var pairs: [AccountPair] = []
@@ -188,7 +261,7 @@ final class AccountTwoRouteBridge: ObservableObject {
     /// gate follows the selected mode. No transport/session teardown.
     func setEnabled(_ enabled: Bool) {
         self.enabled = enabled
-        if !enabled { cancelRecovery(); wantsRunning = false }
+        if !enabled { cancelRecovery(); clearMAXRecovery(); wantsRunning = false }
     }
     @Published private(set) var running = false
     @Published private(set) var transitioning = false
@@ -197,6 +270,9 @@ final class AccountTwoRouteBridge: ObservableObject {
     @Published private(set) var skipped: [Int] = []
     @Published private(set) var sent: [Int] = []
     @Published private(set) var groups: [BridgeChat] = []
+    /// Per route: its first Telegram→MAX item was attempted but delivery could
+    /// not be proven. The UI offers only explicit manual outcomes.
+    @Published private(set) var deliveryUncertain: [Bool] = []
     @Published private var bridgeFailed = false
     private enum GroupService: CaseIterable { case max, telegram }
     @Published private var groupStates: [GroupService: GroupLoadState] = [:]
@@ -275,7 +351,7 @@ final class AccountTwoRouteBridge: ObservableObject {
     var phase: BridgePhase {
         if running { return maxReadyProvider() && telegramConnected ? .running : .waiting }
         if wantsRunning {
-            if recoveryAttempt > 0 || recoveryTask != nil { return .recovering }
+            if recoveryAttempt > 0 || recoveryTask != nil || maxResumeTask != nil { return .recovering }
             return .waiting
         }
         if transitioning || launchStartPending { return .waiting }
@@ -285,7 +361,7 @@ final class AccountTwoRouteBridge: ObservableObject {
     var activePairIDs: Set<UUID> {
         guard phase == .running else { return [] }
         return Set(zip(pairs, states).compactMap { pair, state in
-            state.toMAXFailed || state.toTGFailed ? nil : pair.id
+            state.toMAXFailed || state.toTGFailed || state.toMAXHeld ? nil : pair.id
         })
     }
 
@@ -445,6 +521,10 @@ final class AccountTwoRouteBridge: ObservableObject {
     private var hadReadyAuth = false
     private var hadReadyConnection = false
     private var hadMAXConnection = false
+    /// Last MAX state written to the journal. `relay.js` repeats the same
+    /// `disconnected` state on every failed reconnect (~36 s apart), so only a
+    /// real state change is recorded instead of identical back-to-back lines.
+    private var lastNotedMAXState: AccountTwoRoutesJournal.MAXState?
 
     // MARK: - Account-only recovery (in-memory intent only)
 
@@ -457,6 +537,36 @@ final class AccountTwoRouteBridge: ObservableObject {
     @Published private(set) var recoveryAttempt = 0
     private var recoveryGeneration = 0
     private var recoveryTask: Task<Void, Never>?
+
+    /// Bounded resume after an automatic MAX stop (`.maxAuthLost`,
+    /// `.maxDisconnected`, `.maxNavigationReset`). It is a separate desire from
+    /// `wantsRunning`: the stop is real, but a bridge that was meant to run may
+    /// reopen itself once MAX proves a new authenticated session. A manual stop
+    /// always drops this, and repeats are capped.
+    var maxResumePolicy = MAXResumePolicy()
+    private(set) var maxResumePending = false
+    private(set) var maxResumeAttempts = 0
+    private var maxResumeGeneration = 0
+    private var maxResumeTask: Task<Void, Never>?
+
+    // MARK: - MAX page readiness watchdog (automatic-stop continuation)
+
+    /// Injected by tests; production keeps the bounded defaults.
+    var maxPageWatchdogPolicy = MAXPageWatchdogPolicy()
+    /// Production wires this to `Model`'s bounded page-reload scheduler (the
+    /// same one a WebKit process crash uses). A non-`scheduled` answer never
+    /// spends reload budget or duplicates the request.
+    var maxPageRecoveryRequest: (() -> MAXPageRecoveryOutcome)?
+    /// Only an automatic MAX stop may arm the watchdog; a manual stop and a
+    /// MAX auth rejection must never reload the page behind the user.
+    private var maxPageWatchdogEligible = false
+    private var maxPageWatchdogTask: Task<Void, Never>?
+    private var maxPageWatchdogGeneration = 0
+    /// Sliding window of watchdog reloads; never journaled, only bounded.
+    private var maxPageReloadTimes: [Date] = []
+    private(set) var maxPageRecoveryBlocked = false
+    var maxPageWatchdogActive: Bool { maxPageWatchdogTask != nil }
+    var maxPageWatchdogReloads: Int { maxPageReloadTimes.count }
 
     init(defaults: UserDefaults, max: MaxWeb, enabled: Bool, journal: AccountTwoRoutesJournal? = nil,
          secretStore: SecretStore? = nil) {
@@ -574,8 +684,20 @@ final class AccountTwoRouteBridge: ObservableObject {
 
     func initialize() { initialize(restoring: nil) }
 
+    /// Route TDLib's fatal-error callback into the content-free account
+    /// journal. Must run before the transport is created (which registers the
+    /// callback); the sink appends from the abort thread, never the main one.
+    private func installFatalRecorder() {
+        let url = journal.fileURL
+        AccountTwoRoutesJournal.prepareFatalAppend(to: url)
+        TDLibFatalErrorReporting.install { diagnostic in
+            AccountTwoRoutesJournal.appendFatal(diagnostic, to: url)
+        }
+    }
+
     private func initialize(restoring credentials: TelegramCredentials?) {
         guard enabled, session == nil else { return }
+        installFatalRecorder()
         refreshStandalone()
         guard !standaloneRunning else {
             telegramStatus = L10n.text("the_separate_telegram_account_app_is_open")
@@ -808,6 +930,70 @@ final class AccountTwoRouteBridge: ObservableObject {
         return loadGroupList(service)
     }
 
+    private func readingTimeoutReason(_ timedOut: Bool, telegramRejected: Bool) -> String {
+        if telegramRejected { return L10n.text("telegram_could_not_confirm_access_to_the") }
+        if timedOut {
+            return L10n.text("could_not_start_1",
+                             AccountTwoRoutesJournal.StartFailure.readinessTimeout.displayText)
+        }
+        return L10n.text("could_not_start_the_bridge_check_the")
+    }
+
+    /// Poll the fixed readiness gates until all are open, the caller is
+    /// cancelled/retired or the bounded deadline expires. The journal records
+    /// only the first typed waiting reason and each change; the UI shows the
+    /// human text. Returns nil on success.
+    private func awaitRouteReadiness(run current: UUID) async -> AccountRouteReadiness? {
+        let deadline = Date().addingTimeInterval(Swift.max(0, routeReadinessTimeout))
+        var lastReason: AccountTwoRoutesJournal.StartPending?
+        var lastOutcome: AccountRouteReadiness = .failed
+        func record(_ outcome: AccountRouteReadiness) {
+            guard case .waiting(let reason) = outcome, reason != lastReason else { return }
+            lastReason = reason
+            lastOutcome = outcome
+            status = reason.displayText
+            note(.startWaiting(reason), force: true)
+        }
+        while true {
+            guard run == current, !Task.isCancelled, !shuttingDown else { return .failed }
+            let local = localRouteReadiness(run: current)
+            if case .waiting = local {
+                record(local)
+            } else if case .failed = local {
+                return .failed
+            } else {
+                guard let maxRouteReadinessProvider else { return nil }
+                // Record the wait before the asynchronous probe so the UI and
+                // journal show a reason even if WebKit is slow to answer.
+                record(.waiting(.maxRoutes))
+                let outcome = await maxRouteReadinessProvider(pairs.map(\.maxID), current)
+                guard run == current else { return .failed }
+                switch outcome {
+                case .ready: return nil
+                case .failed: return .failed
+                case .waiting: record(outcome)
+                }
+            }
+            if Date() >= deadline { return lastOutcome }
+            do {
+                try await Task.sleep(for: .seconds(Swift.max(0.01, routeReadinessPollInterval)))
+            } catch {
+                return .failed
+            }
+        }
+    }
+
+    private func localRouteReadiness(run current: UUID) -> AccountRouteReadiness {
+        guard run == current else { return .failed }
+        if !telegramConnected { return .waiting(.telegramGroups) }
+        if !maxReadyProvider() { return .waiting(.maxPage) }
+        guard case .loaded = groupStates[.max], hasSavedEndpoints(.max) else { return .waiting(.maxGroups) }
+        guard case .loaded = groupStates[.telegram], hasSavedEndpoints(.telegram) else {
+            return .waiting(.telegramGroups)
+        }
+        return .ready
+    }
+
     private func checkGroupLists() -> String? {
         for (service, name) in [(GroupService.max, "MAX"), (.telegram, "Telegram")] {
             guard case .loaded = groupStates[service] else {
@@ -866,6 +1052,7 @@ final class AccountTwoRouteBridge: ObservableObject {
         // A changed definition needs a fresh manual start and fresh dedupe state.
         cancelLaunchStart()
         cancelRecovery()
+        clearMAXRecovery()
         session?.stopBridge()
         states.removeAll()
         defaults.set(data, forKey: AccountTwoRoutes.pairsKey)
@@ -886,6 +1073,7 @@ final class AccountTwoRouteBridge: ObservableObject {
     private func resetRouteStatus() {
         sent = Array(repeating: 0, count: pairs.count)
         skipped = Array(repeating: 0, count: pairs.count)
+        deliveryUncertain = Array(repeating: false, count: pairs.count)
         routeStatus = pairs.indices.map { L10n.text("route_1_waiting", Self.route($0).label) }
     }
 
@@ -905,6 +1093,7 @@ final class AccountTwoRouteBridge: ObservableObject {
                 if previous != "ready", telegramConnected { loadGroupList(.telegram) }
                 scheduleLaunchStartIfReady()
                 scheduleRecoveryIfNeeded()
+                scheduleMAXResumeIfNeeded()
             }
             if step != "ready" {
                 if launchStart == .waiting, previous != "ready", step != "waitTdlibParameters" {
@@ -954,6 +1143,7 @@ final class AccountTwoRouteBridge: ObservableObject {
                     loadGroupList(.telegram)
                     scheduleLaunchStartIfReady()
                     scheduleRecoveryIfNeeded()
+                    scheduleMAXResumeIfNeeded()
                 }
             } else if previous == "соединение готово" {
                 invalidateGroupList(.telegram)
@@ -981,9 +1171,21 @@ final class AccountTwoRouteBridge: ObservableObject {
 
     func noteMAXState(_ state: AccountTwoRoutesJournal.MAXState) {
         guard enabled else { return }
-        note(.maxStateChanged(state))
+        // Only a real state change is journaled and reflected in recovery
+        // side effects. `relay.js` re-reports `disconnected` on every failed
+        // reconnect (about every 36 seconds); those repeats must not spam.
+        guard state != lastNotedMAXState else { return }
+        lastNotedMAXState = state
+        note(.maxStateChanged(state), force: true)
         switch state {
         case .connected:
+            // A live authenticated ready makes the watchdog unnecessary; it
+            // must never reload a healthy page. A successful recovery also
+            // starts a fresh reload budget.
+            cancelMAXPageWatchdog()
+            maxPageWatchdogEligible = false
+            maxPageRecoveryBlocked = false
+            maxPageReloadTimes.removeAll()
             if hadMAXConnection { note(.recovery(.maxReconnected)) }
             hadMAXConnection = true
         case .loginError, .navigationReset:
@@ -1002,8 +1204,20 @@ final class AccountTwoRouteBridge: ObservableObject {
     /// of recovery, which requires a previously established run.
     func noteMAXAuthenticated(newConnection: Bool) {
         guard enabled else { return }
+        // Every authenticated `ready` proves the page's JS world is alive:
+        // stand the watchdog down and start a fresh reload budget. This also
+        // covers a replaced-connection ready that `noteMAXState` coalesces
+        // into an unchanged `.connected` line.
+        maxPageWatchdogEligible = false
+        maxPageRecoveryBlocked = false
+        maxPageReloadTimes.removeAll()
+        cancelMAXPageWatchdog()
         if newConnection { loadGroupList(.max) }
         scheduleLaunchStartIfReady()
+        scheduleMAXResumeIfNeeded()
+        // An armed resume owns the restart. Letting the plain recovery
+        // scheduler compete here would bypass the bounded budget.
+        guard !maxResumePending else { return }
         guard wantsRunning, !running else { return }
         guard authStep == "ready", session != nil else {
             // Desire survives; TG auth becoming ready schedules the resume.
@@ -1017,7 +1231,7 @@ final class AccountTwoRouteBridge: ObservableObject {
     /// can never start more than one recovery owner.
     private func scheduleRecoveryIfNeeded() {
         guard enabled, wantsRunning, hasStartedForIntent, !running, !transitioning,
-              pendingGroupStart == nil, recoveryTask == nil else { return }
+              pendingGroupStart == nil, recoveryTask == nil, !maxResumePending else { return }
         guard telegramConnected, session != nil, maxReadyProvider() else { return }
         let generation = recoveryGeneration
         recoveryTask = Task { @MainActor [weak self] in
@@ -1072,6 +1286,231 @@ final class AccountTwoRouteBridge: ObservableObject {
         note(.recovery(.cancel), level: .warning, force: true)
     }
 
+    /// Called after every automatic MAX stop (`.maxAuthLost`, `.maxDisconnected`,
+    /// `.maxNavigationReset`). A bridge that was meant to run (`wantsRunning`,
+    /// a live run or a pending launch start) keeps a bounded desire to reopen
+    /// once MAX reports an authenticated `ready`. A stop the user asked for
+    /// never reaches this method with `hadIntent == true`.
+    ///
+    /// `allowPageRecovery` is true for a transport/navigation loss, where a
+    /// dead MAX JS world can only be healed by reloading the page. A MAX auth
+    /// rejection is different: the user has to sign in and the panel is shown,
+    /// so the watchdog must not reload it from under them.
+    private func armMAXRecovery(hadIntent: Bool, allowPageRecovery: Bool) {
+        guard enabled else { return }
+        if allowPageRecovery {
+            maxPageWatchdogEligible = true
+        } else {
+            maxPageWatchdogEligible = false
+            cancelMAXPageWatchdog()
+        }
+        if maxResumePending {
+            // MAX failed again while the resume was pending. A still-sleeping
+            // retry is cancelled: its attempt was already charged when it was
+            // scheduled, and it must not fire against a MAX that is not ready.
+            // A fresh authenticated `ready` is required before the next one.
+            if maxResumeTask != nil {
+                maxResumeTask?.cancel()
+                maxResumeTask = nil
+            }
+        } else if hadIntent {
+            maxResumePending = true
+            maxResumeAttempts = 0
+        } else {
+            return
+        }
+        if maxResumeAttempts >= maxResumePolicy.maxAttempts {
+            exhaustMAXRecovery()
+            return
+        }
+        scheduleMAXResumeIfNeeded()
+    }
+
+    /// Single-flight scheduler for the bounded MAX resume (auth loss,
+    /// disconnect, navigation reset). It uses the same verified start path as
+    /// every other automatic re-arm, and only runs while MAX and TDLib are both
+    /// genuinely ready.
+    private func scheduleMAXResumeIfNeeded() {
+        guard enabled, maxResumePending else { return }
+        if maxResumeAttempts >= maxResumePolicy.maxAttempts {
+            exhaustMAXRecovery()
+            return
+        }
+        // Waiting for a fresh authenticated `ready` is exactly when the page
+        // can be dead without saying so. Arm the bounded watchdog once; a
+        // repeated scheduler call never restarts its timer.
+        armMAXPageWatchdog()
+        guard !running, !transitioning, pendingGroupStart == nil, !restartPending,
+              maxResumeTask == nil, recoveryTask == nil,
+              telegramConnected, session != nil, maxReadyProvider() else { return }
+        let generation = maxResumeGeneration
+        // Charge the attempt at the moment a confirmed re-authentication arms
+        // it. A ready/loginError flap therefore spends the budget even if the
+        // delayed start never runs, so it cannot loop forever.
+        maxResumeAttempts += 1
+        let attempt = maxResumeAttempts
+        let delay = maxResumePolicy.delay(forAttempt: attempt)
+        maxResumeTask = Task { @MainActor [weak self] in
+            do { try await Task.sleep(for: .seconds(delay)) } catch { return }
+            guard let self else { return }
+            self.maxResumeTask = nil
+            guard self.maxResumeGeneration == generation,
+                  self.maxResumePending, self.enabled, !self.running,
+                  !self.transitioning, self.pendingGroupStart == nil,
+                  self.telegramConnected, self.session != nil,
+                  self.maxReadyProvider() else { return }
+            // The desire exists only for this attempt; `start(fromRecovery:)`
+            // must not reset the budget or race a manual start.
+            self.wantsRunning = true
+            self.note(.recovery(.attempt), force: true)
+            await self.start(fromRecovery: true)
+            if self.running {
+                self.maxResumePending = false
+                self.maxResumeAttempts = 0
+                self.wantsRunning = true
+                return
+            }
+            guard self.maxResumePending else { return }
+            self.wantsRunning = false
+            if self.maxResumeAttempts >= self.maxResumePolicy.maxAttempts {
+                self.exhaustMAXRecovery()
+            } else if self.maxResumeGeneration == generation {
+                // A failed attempt may still be retried, but only after the
+                // backoff and only while both sides remain ready. If MAX sent
+                // `loginError`, `maxReadyProvider()` is false and the next
+                // attempt waits for a new authenticated `ready`.
+                self.scheduleMAXResumeIfNeeded()
+            }
+        }
+    }
+
+    /// The budget is spent. Make the refusal visible with the same typed
+    /// journal codes as any other failed start, and stop trying until a human
+    /// starts the bridge again.
+    private func exhaustMAXRecovery() {
+        guard maxResumePending else { return }
+        maxResumePending = false
+        maxResumeAttempts = 0
+        maxResumeGeneration &+= 1
+        maxResumeTask?.cancel()
+        maxResumeTask = nil
+        maxPageWatchdogEligible = false
+        cancelMAXPageWatchdog()
+        wantsRunning = false
+        bridgeFailed = true
+        let failure = AccountTwoRoutesJournal.StartFailure.blocked
+        status = L10n.text("could_not_start_1", failure.displayText)
+        note(.recovery(.blocked), level: .warning, force: true)
+        note(.startFailed(failure), level: .warning)
+    }
+
+    /// Manual stop, auth loss of another kind, pair changes and shutdown drop
+    /// the MAX resume desire. A new manual start also lands here before it
+    /// replaces a pending retry.
+    private func clearMAXRecovery() {
+        let hadState = maxResumePending || maxResumeTask != nil || maxResumeAttempts > 0
+            || maxPageWatchdogEligible || maxPageWatchdogTask != nil || maxPageRecoveryBlocked
+            || !maxPageReloadTimes.isEmpty
+        guard hadState else { return }
+        maxResumePending = false
+        maxResumeAttempts = 0
+        maxResumeGeneration &+= 1
+        maxResumeTask?.cancel()
+        maxResumeTask = nil
+        // A manual stop or a successful start clears both the page watchdog
+        // and its sliding reload budget.
+        maxPageWatchdogEligible = false
+        maxPageRecoveryBlocked = false
+        maxPageReloadTimes.removeAll()
+        cancelMAXPageWatchdog()
+    }
+
+    // MARK: - MAX page readiness watchdog
+
+    /// Schedules a single bounded readiness check. Idempotent: a repeated
+    /// automatic `disconnected` (relay.js repeats it roughly every 36 s) must
+    /// not push the deadline forward, otherwise a 45 s window would never
+    /// elapse and the page would never be recovered.
+    private func armMAXPageWatchdog() {
+        guard enabled, maxPageWatchdogEligible, maxResumePending, !maxPageRecoveryBlocked,
+              !shuttingDown, !maxReadyProvider(), maxPageWatchdogTask == nil else { return }
+        let timeout = Swift.max(0.01, maxPageWatchdogPolicy.readyTimeout)
+        let generation = maxPageWatchdogGeneration
+        maxPageWatchdogTask = Task { @MainActor [weak self] in
+            do { try await Task.sleep(for: .seconds(timeout)) } catch { return }
+            guard let self, self.maxPageWatchdogGeneration == generation else { return }
+            self.maxPageWatchdogTask = nil
+            self.evaluateMAXPageWatchdog()
+        }
+    }
+
+    private func cancelMAXPageWatchdog() {
+        maxPageWatchdogGeneration &+= 1
+        maxPageWatchdogTask?.cancel()
+        maxPageWatchdogTask = nil
+    }
+
+    /// The deadline expired. Reload only for a still-pending, automatic stop
+    /// with a ready Telegram session and no live MAX ready. Everything else
+    /// either re-arms the same single check (no budget spent) or stands down.
+    private func evaluateMAXPageWatchdog() {
+        guard enabled, !shuttingDown, maxPageWatchdogEligible, maxResumePending,
+              !maxPageRecoveryBlocked else { return }
+        // A live authenticated ready is the proof the watchdog exists to wait
+        // for; never reload over it.
+        guard !maxReadyProvider() else { return }
+        // Telegram must be able to start the routes afterwards. Without it a
+        // reload would only spend budget; stand down now and let the Telegram
+        // ready paths re-arm the watchdog in `scheduleMAXResumeIfNeeded`.
+        guard telegramConnected, session != nil else { return }
+        let now = Date()
+        let window = Swift.max(0, maxPageWatchdogPolicy.window)
+        maxPageReloadTimes.removeAll { now.timeIntervalSince($0) >= window }
+        let limit = Swift.max(1, maxPageWatchdogPolicy.maxReloads)
+        guard maxPageReloadTimes.count < limit else {
+            exhaustMAXPageWatchdog()
+            return
+        }
+        // The reload itself reuses `Model`'s bounded page-recovery scheduler
+        // and its typed `maxPage*` journal codes.
+        guard let request = maxPageRecoveryRequest else { return }
+        switch request() {
+        case .scheduled:
+            maxPageReloadTimes.append(now)
+            // Wait for the reloaded page's authenticated ready before deciding
+            // again. The existing bounded start runs when that ready arrives.
+            armMAXPageWatchdog()
+        case .busy:
+            // Another bounded recovery will reload the page; just check again.
+            armMAXPageWatchdog()
+        case .unavailable:
+            // Nothing can reload the page automatically. Surface the refusal
+            // instead of waiting forever (the original residual hole).
+            exhaustMAXPageWatchdog()
+        }
+    }
+
+    /// The reload budget is spent. Stop trying and surface the refusal with
+    /// the same typed codes as any other blocked start, exactly like the
+    /// bounded resume budget does.
+    private func exhaustMAXPageWatchdog() {
+        guard maxPageWatchdogEligible, !maxPageRecoveryBlocked else { return }
+        maxPageRecoveryBlocked = true
+        maxPageWatchdogEligible = false
+        cancelMAXPageWatchdog()
+        maxResumePending = false
+        maxResumeAttempts = 0
+        maxResumeGeneration &+= 1
+        maxResumeTask?.cancel()
+        maxResumeTask = nil
+        wantsRunning = false
+        bridgeFailed = true
+        let failure = AccountTwoRoutesJournal.StartFailure.blocked
+        status = L10n.text("could_not_start_1", failure.displayText)
+        note(.recovery(.blocked), level: .warning, force: true)
+        note(.startFailed(failure), level: .warning)
+    }
+
     /// Drops the in-memory desire and any pending retry. Used by manual stop,
     /// auth loss, pair changes and shutdown.
     private func cancelRecovery() {
@@ -1096,6 +1535,33 @@ final class AccountTwoRouteBridge: ObservableObject {
             routeStatus[index] = L10n.text("route_1_message_skipped_2", Self.route(index).label, reason)
         }
         note(.routeSend(route: Self.route(index), direction: direction, result: result))
+    }
+
+    /// Explicit human decision after checking the MAX chat: the held item is
+    /// known to be undelivered, so it may be sent now.
+    func retryUncertainDelivery(index: Int) {
+        guard running, let run, states.indices.contains(index),
+              deliveryUncertain.indices.contains(index), deliveryUncertain[index] else { return }
+        let state = states[index]
+        state.maxInFlight = nil
+        state.toMAXHeld = false
+        deliveryUncertain[index] = false
+        routeStatus[index] = L10n.text("route_1_open", Self.route(index).label)
+        drainMAX(index, run: run)
+    }
+
+    /// Explicit human decision: the item is visible in the MAX chat and was
+    /// delivered, so the held copy is removed without ever sending it again.
+    func discardUncertainDelivery(index: Int) {
+        guard running, let run, states.indices.contains(index),
+              deliveryUncertain.indices.contains(index), deliveryUncertain[index] else { return }
+        let state = states[index]
+        state.maxInFlight = nil
+        if !state.toMAX.isEmpty { state.toMAX.removeFirst() }
+        state.toMAXHeld = false
+        deliveryUncertain[index] = false
+        routeStatus[index] = L10n.text("route_1_open", Self.route(index).label)
+        drainMAX(index, run: run)
     }
 
     private func skipTelegramAttachment(index: Int, sticker: BridgeMedia.StickerRejection?) {
@@ -1235,15 +1701,18 @@ final class AccountTwoRouteBridge: ObservableObject {
 
     private func drainMAX(_ index: Int, run: UUID) {
         let state = states[index]
-        guard running, state.maxTask == nil, !state.toMAX.isEmpty, !state.toMAXFailed else { return }
+        guard running, state.maxTask == nil, !state.toMAX.isEmpty,
+              !state.toMAXFailed, !state.toMAXHeld else { return }
         let chat = pairs[index].maxID
         let source = pairs[index].tgID
         state.maxTask = Task { [weak self] in
             guard let self else { return }
             defer { state.maxTask = nil }
-            while self.run == run, !Task.isCancelled, !state.toMAX.isEmpty {
+            while self.run == run, !Task.isCancelled, !state.toMAX.isEmpty, !state.toMAXHeld {
                 let item = state.toMAX.removeFirst()
+                state.maxInFlight = item
                 var stickerSendStatus: String?
+                var sendOperation = AccountTwoRoutesJournal.MAXSendOperation.text
                 do {
                     switch item {
                     case .text(let text):
@@ -1286,34 +1755,63 @@ final class AccountTwoRouteBridge: ObservableObject {
                             let context = format.map { stickerStatus($0, stage) + " — " } ?? ""
                             self.skipMedia(index: index, error: error, direction: .toMAX, context: context)
                             if !caption.isEmpty, media.kind != .sticker || hasText {
+                                sendOperation = .caption
+                                // The attachment was skipped; only its caption
+                                // is still an outbound item if this call fails.
+                                state.maxInFlight = .text(caption)
                                 try await self.max.sendAccount(chat: chat, text: caption, run: run)
                             }
+                            state.maxInFlight = nil
                             continue
                         }
                         guard self.run == run, !Task.isCancelled else { return }
                         defer { withExtendedLifetime(file) {} }
+                        sendOperation = .init(kind: outbound.kind)
                         try await self.max.sendAccountMedia(chat: chat, kind: outbound.kind, data: outbound.bytes, text: caption,
                                                             fileName: outbound.name, mime: outbound.mime,
                                                             duration: media.duration, run: run)
                     }
                 } catch {
+                    // An automatic disconnect may have retired this run while
+                    // WebKit was still answering. `invalidateRun` already put
+                    // the in-flight item back as held; the old worker must not
+                    // touch the new queue.
                     guard self.run == run else { return }
                     let context = stickerSendStatus.map { $0 + " — " } ?? ""
                     self.routeStatus[index] = L10n.text("route_1_2_could_not_send_to", Self.route(index).label, context)
-                    // Only a typed system timeout is classified; raw error text
-                    // is never inspected or persisted.
-                    let timedOut = (error as? URLError)?.code == .timedOut
-                    self.note(.routeSend(route: Self.route(index), direction: .toMAX,
-                                         result: timedOut ? .timeout : .failure), level: .warning)
+                    self.note(.maxSendFailure(route: Self.route(index), operation: sendOperation,
+                                              failure: .init(error: error)), level: .warning)
+                    // Diagnostics do not change delivery certainty or retry policy.
+                    // Raw error text is never inspected or persisted.
                     // A confirmed rejection affects this item only. It has already
                     // been removed; never retry it or resend its caption separately.
-                    if error is MaxWeb.AccountSendError, !Task.isCancelled { continue }
+                    if error is MaxWeb.AccountSendError, !Task.isCancelled {
+                        // The relay explicitly rejected this send, so delivery
+                        // is ruled out for this item only. It stays consumed and
+                        // the queue continues with the next message.
+                        state.maxInFlight = nil
+                        self.routeStatus[index] = L10n.text("route_1_max_rejected_the_send",
+                                                           Self.route(index).label)
+                        self.note(.routeSend(route: Self.route(index), direction: .toMAX,
+                                             result: .failure), level: .warning)
+                        continue
+                    }
                     // WebKit/offline/timeout errors may have delivered the item.
-                    // Retain the conservative stop for an uncertain outcome.
-                    state.toMAXFailed = true
-                    state.toMAX.removeAll()
+                    // Keep it and block the route: never retry without proof of
+                    // non-delivery. The UI/journal expose the uncertain state and
+                    // only an explicit human action may resend or discard it.
+                    let retryItem = state.maxInFlight ?? item
+                    state.maxInFlight = nil
+                    state.toMAX.insert(retryItem, at: 0)
+                    state.toMAXHeld = true
+                    self.deliveryUncertain[index] = true
+                    self.routeStatus[index] = L10n.text("route_1_delivery_unconfirmed_check_before_retry",
+                                                        Self.route(index).label)
+                    self.note(.routeSend(route: Self.route(index), direction: .toMAX,
+                                         result: .deliveryUncertain), level: .warning)
                     return
                 }
+                state.maxInFlight = nil
                 guard self.run == run else { return }
                 if let stickerSendStatus, !state.toTGFailed {
                     self.routeStatus[index] = L10n.text("route_1_confirmed_2", Self.route(index).label, stickerSendStatus)
@@ -1405,6 +1903,7 @@ final class AccountTwoRouteBridge: ObservableObject {
         if !fromRecovery {
             // A fresh manual action supersedes any pending retry, then records
             // a new desire. A recovery re-arm must not change the desire.
+            clearMAXRecovery()
             cancelRecovery()
             wantsRunning = true
         }
@@ -1455,16 +1954,33 @@ final class AccountTwoRouteBridge: ObservableObject {
             transitioning = false
             if !fromRecovery { scheduleRecoveryIfNeeded() }
         }
+        resetRouteStatus()
         if fromRecovery, states.count == pairs.count {
             // New workers own new queues. The retired workers can finish an
             // in-flight call without retaining or modifying the new queues.
-            states = states.map { AccountRouteState(seenMAX: $0.seenMAX) }
+            // Only an item whose delivery is still unknown is carried over:
+            // it stays held and is never resent automatically.
+            let previous = states
+            states = previous.map { old in
+                let next = AccountRouteState(seenMAX: old.seenMAX)
+                if old.toMAXHeld {
+                    next.toMAX = old.toMAX
+                    next.toMAXHeld = true
+                }
+                return next
+            }
+            deliveryUncertain = previous.map(\.toMAXHeld)
         } else {
             states = pairs.map { _ in AccountRouteState() }
+            deliveryUncertain = Array(repeating: false, count: pairs.count)
         }
-        resetRouteStatus()
+        for (index, state) in states.enumerated() where state.toMAXHeld {
+            routeStatus[index] = L10n.text("route_1_delivery_unconfirmed_check_before_retry",
+                                           Self.route(index).label)
+        }
         status = L10n.text("starting_the_telegram_account_bridge")
         var telegramRejected = false
+        var readinessTimedOut = false
         do {
             try await max.configureAccount(chats: pairs.map(\.maxID), run: current)
             if run == current, telegramConnected, maxReadyProvider() {
@@ -1476,12 +1992,39 @@ final class AccountTwoRouteBridge: ObservableObject {
                     invalidateGroupList(.telegram)
                     throw RelayError.configuration
                 }
+                // Configuration returning true is not proof that a route is
+                // open. Withhold `startSucceeded` until the MAX page, account
+                // socket, selected groups and Telegram selection all verify.
+                if let outcome = await awaitRouteReadiness(run: current) {
+                    if case .failed = outcome { throw RelayError.configuration }
+                    readinessTimedOut = true
+                    throw AccountRouteReadinessTimeout()
+                }
+                guard run == current, telegramConnected, maxReadyProvider() else {
+                    readinessTimedOut = true
+                    throw AccountRouteReadinessTimeout()
+                }
+                // Re-check after the await: a disconnect could have invalidated
+                // the group snapshot while readiness was being proven.
+                if checkGroupLists() != nil {
+                    readinessTimedOut = true
+                    throw AccountRouteReadinessTimeout()
+                }
                 hasStartedForIntent = true
                 running = true
+                // Any verified start satisfies the armed desire, including one
+                // that won a race with the delayed resume attempt.
+                clearMAXRecovery()
                 status = L10n.text("the_bridge_is_running_it_forwards_new")
                 note(.startSucceeded)
                 for index in pairs.indices {
-                    routeStatus[index] = L10n.text("route_1_open", Self.route(index).label)
+                    if states[index].toMAXHeld, deliveryUncertain.indices.contains(index),
+                       deliveryUncertain[index] {
+                        routeStatus[index] = L10n.text("route_1_delivery_unconfirmed_check_before_retry",
+                                                       Self.route(index).label)
+                    } else {
+                        routeStatus[index] = L10n.text("route_1_open", Self.route(index).label)
+                    }
                     drainMAX(index, run: current)
                     drainTG(index, run: current)
                 }
@@ -1495,13 +2038,12 @@ final class AccountTwoRouteBridge: ObservableObject {
         if run == current {
             if !fromRecovery { wantsRunning = false }
             let failure: AccountTwoRoutesJournal.StartFailure =
-                (telegramRejected || !telegramConnected || !maxReadyProvider()) ? .routesRejected : .configureFailed
+                readinessTimedOut ? .readinessTimeout
+                : (telegramRejected || !telegramConnected || !maxReadyProvider()) ? .routesRejected : .configureFailed
             note(.startFailed(failure), level: .warning)
             note(.stopped(.startFailed), level: .warning)
             bridgeFailed = true
-            let reason = telegramRejected
-                ? L10n.text("telegram_could_not_confirm_access_to_the")
-                : L10n.text("could_not_start_the_bridge_check_the")
+            let reason = readingTimeoutReason(readinessTimedOut, telegramRejected: telegramRejected)
             invalidateRun(reason: reason, preserveDedupe: fromRecovery)
         }
         try? await max.configureAccount(chats: [], run: nil)
@@ -1516,16 +2058,28 @@ final class AccountTwoRouteBridge: ObservableObject {
         run = nil
         running = false
         routeStatus = pairs.indices.map { L10n.text("route_1_stopped", Self.route($0).label) }
-        for state in states {
+        for (index, state) in states.enumerated() {
             state.maxTask?.cancel()
             state.tgTask?.cancel()
-            state.toMAX.removeAll()
+            if preserveDedupe, let inFlight = state.maxInFlight {
+                // The outcome of the interrupted WebKit call is unknown. It
+                // becomes the held head of the recovered queue; nothing sends
+                // it again without an explicit human decision.
+                state.toMAX.insert(inFlight, at: 0)
+                state.toMAXHeld = true
+                if deliveryUncertain.indices.contains(index) { deliveryUncertain[index] = true }
+            }
+            state.maxInFlight = nil
+            if !(preserveDedupe && state.toMAXHeld) { state.toMAX.removeAll() }
             state.toTG.removeAll()
             state.toMAXFailed = false
             state.toTGFailed = false
             if !preserveDedupe { state.seenMAX.removeAll() }
         }
-        if !preserveDedupe { states = [] }
+        if !preserveDedupe {
+            states = []
+            deliveryUncertain = Array(repeating: false, count: pairs.count)
+        }
         status = reason
     }
 
@@ -1537,14 +2091,26 @@ final class AccountTwoRouteBridge: ObservableObject {
     private func beginStop(reason: String, journalReason: AccountTwoRoutesJournal.StopReason,
                            preserveWaitingLaunch: Bool = false) -> Bool {
         guard enabled else { return false }
+        let hadWorkIntent = wantsRunning || hasStartedForIntent || running
+            || launchStartPending || maxResumePending
         if !preserveWaitingLaunch { cancelLaunchStart() }
         restartPending = false
-        let hadIntent = wantsRunning
         retirePendingGroupStart()
-        cancelRecovery()
         bridgeFailed = false
+        cancelRecovery()
+        switch journalReason {
+        case .maxAuthLost, .maxDisconnected, .maxNavigationReset:
+            // Every automatic MAX stop may keep a bounded desire to reopen,
+            // and only for a bridge that was meant to run. A rejected MAX
+            // sign-in needs the user and must not be reloaded behind them;
+            // a transport/navigation loss may justify one bounded reload.
+            armMAXRecovery(hadIntent: hadWorkIntent,
+                           allowPageRecovery: journalReason != .maxAuthLost)
+        default:
+            clearMAXRecovery()
+        }
         if run == nil {
-            note(.stopped(journalReason == .user && !hadIntent ? .neverStarted : journalReason))
+            note(.stopped(journalReason == .user && !hadWorkIntent ? .neverStarted : journalReason))
             status = reason
             states.removeAll()
             session?.stopBridge()
@@ -1559,7 +2125,12 @@ final class AccountTwoRouteBridge: ObservableObject {
     }
 
     private func finishStop() async {
-        defer { transitioning = false }
+        defer {
+            transitioning = false
+            // A reconnect can arrive while the old run is still being
+            // disabled; retry the bounded resume once cleanup is complete.
+            scheduleMAXResumeIfNeeded()
+        }
         try? await max.configureAccount(chats: [], run: nil)
     }
 
@@ -1570,10 +2141,22 @@ final class AccountTwoRouteBridge: ObservableObject {
     }
 
     func stopForMAXDisconnect(reason: String, webProcessTerminated: Bool = false) {
+        // Capture the desire before invalidation: an unstarted manual start
+        // may be retired by `invalidateMAXConnection`, yet it was a real
+        // request to work and may be resumed once MAX is ready again.
+        let hadWorkIntent = wantsRunning || hasStartedForIntent || running
+            || launchStartPending || maxResumePending
         invalidateMAXConnection(reason: reason)
-        guard run != nil else { return }
+        guard run != nil else {
+            if hadWorkIntent { armMAXRecovery(hadIntent: true, allowPageRecovery: true) }
+            return
+        }
         note(.stopped(.maxDisconnected))
         invalidateRun(reason: reason, preserveDedupe: true)
+        // A transport loss is automatic: keep the bounded desire to reopen on
+        // the next authenticated `ready`. While MAX is not ready nothing is
+        // attempted and no budget is spent.
+        armMAXRecovery(hadIntent: hadWorkIntent, allowPageRecovery: true)
         // The terminated page has no relay to disable.
         guard !webProcessTerminated else { return }
         // If a configure is in flight, start owns its cleanup.
@@ -1582,6 +2165,9 @@ final class AccountTwoRouteBridge: ObservableObject {
         Task { @MainActor in
             try? await max.configureAccount(chats: [], run: nil)
             transitioning = false
+            // An armed MAX resume owns the restart; the plain recovery path
+            // stands down while it is pending.
+            scheduleMAXResumeIfNeeded()
             scheduleRecoveryIfNeeded()
         }
     }
@@ -1602,6 +2188,7 @@ final class AccountTwoRouteBridge: ObservableObject {
         invalidateGroupList(.max)
         invalidateGroupList(.telegram)
         cancelRecovery()
+        clearMAXRecovery()
         invalidateRun(reason: L10n.text("the_tdlib_session_is_closing"))
         states = []
         session?.stop()

@@ -877,6 +877,17 @@ private struct MainWindowView: View {
                     Text(account.routeStatus[index]).font(.caption)
                     Text(L10n.text("forwarded_1_skipped_2", account.sent[index], account.skipped[index]))
                         .font(.caption).foregroundStyle(.secondary)
+                    if account.deliveryUncertain.indices.contains(index), account.deliveryUncertain[index] {
+                        HStack {
+                            Button(L10n.text("confirmed_not_delivered_retry")) {
+                                account.retryUncertainDelivery(index: index)
+                            }
+                            Button(L10n.text("confirmed_delivered_remove")) {
+                                account.discardUncertainDelivery(index: index)
+                            }
+                        }
+                        .font(.caption)
+                    }
                     HStack {
                         Button(L10n.text("edit_pair")) { editPair(pair) }
                         Button(L10n.text("delete"), role: .destructive) { account.removePair(id: pair.id) }

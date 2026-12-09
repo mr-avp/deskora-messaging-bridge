@@ -50,7 +50,8 @@ private final class AccountMax: MaxWeb {
     private(set) var deliveryOrder: [String] = []
     private(set) var configured: [[String]] = []
     var failingChats: Set<String> = []
-    var textError: Error = Failure.rejected
+    var textError: Error = MaxWeb.AccountSendError.rejected
+    var textGate: (() async -> Void)?
     private(set) var textAttempts = 0
     var rejectingMedia = false
     var mediaError: Error?
@@ -64,11 +65,13 @@ private final class AccountMax: MaxWeb {
     private(set) var lastRun: UUID?
     override func configureAccount(chats: [String], run: UUID?) async throws {
         configured.append(chats)
-        if let run { lastRun = run }
+        lastRun = run
     }
     override func sendAccount(chat: String, text: String, run: UUID) async throws {
         textAttempts += 1
         if failingChats.contains(chat) { throw textError }
+        await textGate?()
+        if run != lastRun { throw CancellationError() }
         submittedTexts.append((chat, text))
         deliveryOrder.append(chat + ":text")
     }
@@ -126,6 +129,7 @@ final class AccountTwoRoutesTests: XCTestCase {
             return session
         }
         model.account.standaloneIsRunning = { false }
+        model.account.maxResumePolicy = MAXResumePolicy(maxAttempts: 3, baseDelay: 0.01, maxDelay: 0.02)
         if storedPairs == nil {
             model.account.initialize()
         } else {
@@ -819,6 +823,109 @@ final class AccountTwoRoutesTests: XCTestCase {
         model.account.shutdown()
     }
 
+    func testStartWaitsForRouteReadinessBeforeClaimingSuccess() async throws {
+        let (model, _, _, session) = make()
+        defer { model.account.shutdown() }
+        await authorize(session)
+        await pair(model)
+        let journal = model.account.journal
+        var release: CheckedContinuation<AccountRouteReadiness, Never>?
+        model.account.maxRouteReadinessProvider = { _, _ in
+            await withCheckedContinuation { release = $0 }
+        }
+        model.account.routeReadinessTimeout = 5
+        model.account.routeReadinessPollInterval = 0.01
+        let starting = Task { await model.account.start() }
+        await waitFor { release != nil }
+        await waitFor { journal.entries.contains { $0.event == .startWaiting(.maxRoutes) } }
+        XCTAssertFalse(model.account.running)
+        XCTAssertFalse(journal.entries.contains { $0.event == .startSucceeded })
+        XCTAssertTrue(model.account.status.contains("ожидаем"))
+        release?.resume(returning: .ready)
+        await starting.value
+        XCTAssertTrue(model.account.running)
+        XCTAssertTrue(journal.entries.contains { $0.event == .startSucceeded })
+    }
+
+    func testStartReadinessTimeoutIsVisibleFailureNotSuccess() async throws {
+        let (model, _, _, session) = make()
+        defer { model.account.shutdown() }
+        await authorize(session)
+        await pair(model)
+        model.account.maxRouteReadinessProvider = { _, _ in .waiting(.maxRoutes) }
+        model.account.routeReadinessTimeout = 0.1
+        model.account.routeReadinessPollInterval = 0.01
+        await model.account.start()
+        XCTAssertFalse(model.account.running)
+        XCTAssertEqual(model.account.phase, .error)
+        XCTAssertTrue(model.account.journal.entries.contains {
+            $0.event == .startFailed(.readinessTimeout)
+        })
+        XCTAssertFalse(model.account.journal.entries.contains { $0.event == .startSucceeded })
+        XCTAssertTrue(model.account.status.contains("маршруты не открылись"))
+    }
+
+    func testWebKitSendFailureKeepsItemAndOnlyManualRetryResends() async throws {
+        let (model, max, _, session) = make()
+        defer { model.account.shutdown() }
+        await authorize(session)
+        await pair(model)
+        await model.account.start()
+        guard model.account.running else { XCTFail(model.account.status); return }
+        max.failingChats = ["-2001"]
+        max.textError = NSError(domain: WKError.errorDomain,
+                                code: WKError.Code.javaScriptExceptionOccurred.rawValue,
+                                userInfo: [NSLocalizedDescriptionKey: "PRIVATE_TEXT"])
+        session.processIncoming(tgText(id: 41, chat: "-1001", text: "uncertain text"))
+        await waitFor { model.account.deliveryUncertain == [true, false] }
+        XCTAssertEqual(max.textAttempts, 1)
+        try? await Task.sleep(for: .milliseconds(150))
+        XCTAssertEqual(max.textAttempts, 1, "an uncertain send is never retried automatically")
+        XCTAssertTrue(max.submittedTexts.isEmpty)
+        XCTAssertTrue(model.account.routeStatus[0].contains("не подтверждена"))
+        XCTAssertTrue(model.account.journal.entries.contains {
+            $0.event == .routeSend(route: .init(position: 1), direction: .toMAX, result: .deliveryUncertain)
+        })
+
+        max.failingChats = []
+        model.account.retryUncertainDelivery(index: 0)
+        await waitFor { max.submittedTexts.count == 1 }
+        XCTAssertEqual(max.textAttempts, 2)
+        XCTAssertEqual(model.account.deliveryUncertain, [false, false])
+        XCTAssertEqual(model.account.sent[0], 1)
+    }
+
+    func testInFlightSendInterruptedByDisconnectIsKeptAsUncertain() async throws {
+        let (model, max, _, session) = make()
+        defer { model.account.shutdown() }
+        await authorize(session)
+        await pair(model)
+        await model.account.start()
+        guard model.account.running else { XCTFail(model.account.status); return }
+        var release: CheckedContinuation<Void, Never>?
+        max.textGate = { await withCheckedContinuation { release = $0 } }
+        session.processIncoming(tgText(id: 61, chat: "-1001", text: "in flight"))
+        await waitFor { release != nil }
+
+        // The run is retired while WebKit still owns the call: the item must be
+        // moved to the recovered queue as held, never dropped or resent.
+        model.receive(["kind": "disconnected"])
+        await waitFor { !model.account.running }
+        await waitFor { max.lastRun == nil }
+        release?.resume()
+        try? await Task.sleep(for: .milliseconds(50))
+        max.textGate = nil
+        model.receive(["kind": "ready", "groups": []])
+        await waitFor { model.account.running }
+        XCTAssertEqual(model.account.deliveryUncertain, [true, false])
+        XCTAssertTrue(max.submittedTexts.isEmpty, "an interrupted in-flight send is never resent automatically")
+        XCTAssertTrue(model.account.routeStatus[0].contains("не подтверждена"))
+
+        model.account.retryUncertainDelivery(index: 0)
+        await waitFor { max.submittedTexts.count == 1 }
+        XCTAssertEqual(max.submittedTexts.first?.text.contains("in flight"), true)
+    }
+
     func testMediaRejectionDoesNotLatchEitherTelegramToMAXRoute() async throws {
         try await mediaFailureScenario(ambiguous: false)
     }
@@ -827,14 +934,22 @@ final class AccountTwoRoutesTests: XCTestCase {
         try await mediaFailureScenario(ambiguous: true)
     }
 
-    private func mediaFailureScenario(ambiguous: Bool) async throws {
+    func testPhotoWebKitFailureIsDiagnosedWithoutRetryOrCaptionFallback() async throws {
+        let error = NSError(domain: WKError.errorDomain,
+                            code: WKError.Code.javaScriptExceptionOccurred.rawValue,
+                            userInfo: [NSLocalizedDescriptionKey: "PRIVATE_TEXT https://private.invalid",
+                                       "WKJavaScriptExceptionMessage": "PRIVATE_SESSION"])
+        try await mediaFailureScenario(ambiguous: true, webKitError: error)
+    }
+
+    private func mediaFailureScenario(ambiguous: Bool, webKitError: Error? = nil) async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         dirs.append(root)
         let cache = try ManagedMediaCache(root: root, freeSpace: { 2_000_000_000 })
         let (model, max, transport, session) = make(mediaCache: cache)
         defer { model.account.shutdown() }
         max.rejectingMedia = true
-        if ambiguous { max.mediaError = URLError(.timedOut) }
+        if ambiguous { max.mediaError = webKitError ?? URLError(.timedOut) }
         var releaseMedia: [CheckedContinuation<Void, Never>] = []
         max.mediaGate = { await withCheckedContinuation { releaseMedia.append($0) } }
         await authorize(session)
@@ -863,7 +978,7 @@ final class AccountTwoRoutesTests: XCTestCase {
         }
         await waitFor { releaseMedia.count == 2 }
         releaseMedia.forEach { $0.resume() }
-        let result: AccountTwoRoutesJournal.SendResult = ambiguous ? .timeout : .failure
+        let result: AccountTwoRoutesJournal.SendResult = ambiguous ? .deliveryUncertain : .failure
         await waitFor { model.account.journal.entries.filter {
             $0.event == .routeSend(route: .init(position: 1), direction: .toMAX, result: result)
             || $0.event == .routeSend(route: .init(position: 2), direction: .toMAX, result: result)
@@ -875,10 +990,22 @@ final class AccountTwoRoutesTests: XCTestCase {
                                       "id": "reverse", "text": "reverse"])
         }
         if ambiguous {
+            if webKitError != nil {
+                let persisted = try String(contentsOf: model.account.journal.url, encoding: .utf8)
+                XCTAssertTrue(persisted.contains("maxSendFailure.p1.photo.webkitJavaScriptException"))
+                XCTAssertTrue(persisted.contains("maxSendFailure.p2.photo.webkitJavaScriptException"))
+                XCTAssertFalse(persisted.contains("PRIVATE_"))
+                XCTAssertFalse(persisted.contains("private.invalid"))
+            }
             try? await Task.sleep(for: .milliseconds(100))
             XCTAssertTrue(max.submittedTexts.isEmpty)
             XCTAssertEqual(max.submittedMedia.count, 2, "uncertain media is never retried")
             XCTAssertTrue(model.account.activePairIDs.isEmpty)
+            XCTAssertEqual(model.account.deliveryUncertain, [true, true])
+            XCTAssertTrue(model.account.routeStatus.allSatisfy { $0.contains("не подтверждена") })
+            XCTAssertFalse(model.account.journal.entries.contains {
+                $0.event == .routeSend(route: .init(position: 1), direction: .toMAX, result: .success)
+            })
             return
         }
         await waitFor { max.submittedTexts.count == 4 }
@@ -955,11 +1082,12 @@ final class AccountTwoRoutesTests: XCTestCase {
         await pair(model)
         await model.account.start()
         guard model.account.running else { XCTFail(model.account.status); return }
+        let stoppedRun = max.lastRun!
         await model.account.stop()
 
         session.processIncoming(tgText(id: 40, chat: "-1001", text: "после остановки TG"))
-        max.onMessage?(["kind": "message", "accountRun": max.lastRun!.uuidString, "chat": "-2001", "id": "late", "sender": "Маша", "text": "после остановки MAX"])
-        let accepted = await session.sendBridge(chatID: "-1001", text: " late", run: max.lastRun!)
+        max.onMessage?(["kind": "message", "accountRun": stoppedRun.uuidString, "chat": "-2001", "id": "late", "sender": "Маша", "text": "после остановки MAX"])
+        let accepted = await session.sendBridge(chatID: "-1001", text: " late", run: stoppedRun)
         XCTAssertFalse(accepted) // late direct call must be rejected
         try? await Task.sleep(for: .milliseconds(300))
         XCTAssertTrue(max.submittedTexts.isEmpty)

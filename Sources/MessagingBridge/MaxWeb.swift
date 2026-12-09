@@ -258,6 +258,23 @@ enum MaxNavigationFailure: String {
                                  account: true)
     }
 
+    /// Positive proof that each route can actually send right now: the page
+    /// has committed, the relay is authenticated on the run's socket and every
+    /// selected chat is known to it. Any thrown WebKit/JavaScript error is a
+    /// negative result, never an assumed success.
+    func accountRoutesReady(chats: [String], run: UUID) async -> Bool {
+        guard let ready = try? await view.callAsyncJavaScript(
+            """
+            const relay = window.familyRelay;
+            if (!relay || relay.documentGeneration !== generation) return false;
+            return relay.accountRoutesReady(chats, run) === true;
+            """,
+            arguments: ["generation": documentGeneration, "chats": chats, "run": run.uuidString],
+            in: nil, contentWorld: .page
+        ) as? Bool else { return false }
+        return ready
+    }
+
     func sendAccount(chat: String, text: String, run: UUID) async throws {
         let accepted = try await view.callAsyncJavaScript(
             """
@@ -921,6 +938,16 @@ enum MaxNavigationFailure: String {
       };
       const accountActive = (chat, run) => accountRun && accountRun === run && accountSocket === state.socket
         && accountSocket?.readyState === 1 && state.enabled && state.loggedIn && allowedChats().includes(chat);
+      // Positive readiness for every configured route. The host withholds
+      // startSucceeded until this returns true. It checks the committed page,
+      // the run's authenticated socket and every selected group; it sends and
+      // reads nothing.
+      state.accountRoutesReady = (chats, run) => {
+        if (!Array.isArray(chats) || !chats.length || new Set(chats).size !== chats.length) return false;
+        if (typeof document !== 'undefined' && document.readyState === 'loading') return false;
+        if (accountGroupDiscovery && !chats.every(id => availableAccountGroups.has(id))) return false;
+        return chats.every(id => accountActive(id, run));
+      };
       const validAccountChatID = id => typeof id === 'string' && id !== '0'
         && String(Number(id)) === id && Number.isSafeInteger(Number(id));
       state.configureAccount = (chats, run) => {
@@ -1682,16 +1709,22 @@ enum MaxNavigationFailure: String {
       };
 
       state.sendAccountMedia = async (chat, kind, base64, text, fileName, mime, duration, run) => {
-        if (!accountActive(chat, run) || !['photo', 'video', 'videoNote', 'file'].includes(kind)) throw new Error('offline');
+        if (!['photo', 'video', 'videoNote', 'file'].includes(kind)) throw new Error('offline');
+        // Report the allowlisted branch before accountActive: a closing socket
+        // can reject here before the host receives its disconnected event.
+        mediaStage('sendStarted');
+        mediaStage('accountMedia.' + kind);
+        if (!accountActive(chat, run)) {
+          mediaStage('offline');
+          mediaStage('failed');
+          throw new Error('offline');
+        }
         if (accountUploads.size >= 3 || base64.length > 4 * Math.ceil(16 * 1024 * 1024 / 3)) {
           throw new Error('media limit');
         }
         const controller = new AbortController();
         accountUploads.add(controller);
         const timer = setTimeout(() => controller.abort(), 95000);
-        mediaStage('sendStarted');
-        // kind has passed the fixed account allowlist above; no user metadata.
-        mediaStage('accountMedia.' + kind);
         try {
           return await state.sendMedia(chat, kind, base64, text, fileName, mime, duration, run, controller.signal);
         } catch (error) {

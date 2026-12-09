@@ -272,6 +272,11 @@
 "journal.level.info" = "Информация";
 "journal.level.warning" = "Предупреждение";
 "journal.route.result" = "Маршрут %1$@ · %2$@: %3$@";
+"journal.tdlib.fatal" = "TDLib аварийно завершил процесс: %1$@ · %2$@:%3$@";
+"journal.tdlib.fatal.category.disk" = "сбой диска";
+"journal.tdlib.fatal.category.io" = "сбой ввода-вывода";
+"journal.tdlib.fatal.category.other" = "причина не распознана";
+"journal.tdlib.fatal.category.permission" = "нет доступа";
 "journal_entries_1" = "Записи в журнале: %1$@";
 "journal_file_1" = "Файл журнала: %1$@";
 "keep_files_for" = "Срок хранения";
@@ -684,3 +689,16 @@
 
 "sticker_unsupported_features" = "Стикер содержит неподдерживаемые возможности; отправка пропущена";
 "sticker_conversion_failed" = "Не удалось конвертировать стикер; отправка пропущена";
+
+// Start readiness and unconfirmed delivery.
+"routes_did_not_open_before_the_timeout" = "маршруты не открылись до истечения времени ожидания";
+"start_waiting_1" = "Запуск: %1$@";
+"start_waiting_for_the_max_page" = "ожидаем загрузки страницы MAX";
+"start_waiting_for_the_max_group_list" = "ожидаем список групп MAX";
+"start_waiting_for_telegram_groups" = "ожидаем список групп Telegram";
+"start_waiting_for_max_routes" = "ожидаем готовности маршрутов MAX";
+"route_1_delivery_unconfirmed_check_before_retry" = "Маршрут %1$@: доставка не подтверждена, проверьте сообщение в MAX перед повтором.";
+"delivery_unconfirmed_check_before_retry" = "доставка не подтверждена, проверьте перед повтором";
+"route_1_max_rejected_the_send" = "Маршрут %1$@: ошибка отправки — MAX отклонил сообщение.";
+"confirmed_not_delivered_retry" = "Проверено: не доставлено — повторить";
+"confirmed_delivered_remove" = "Проверено: доставлено — убрать";

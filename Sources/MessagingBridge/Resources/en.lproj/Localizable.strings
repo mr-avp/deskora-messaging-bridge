@@ -272,6 +272,11 @@
 "journal.level.info" = "Info";
 "journal.level.warning" = "Warning";
 "journal.route.result" = "Route %1$@ · %2$@: %3$@";
+"journal.tdlib.fatal" = "TDLib aborted the process: %1$@ · %2$@:%3$@";
+"journal.tdlib.fatal.category.disk" = "disk failure";
+"journal.tdlib.fatal.category.io" = "I/O failure";
+"journal.tdlib.fatal.category.other" = "cause not recognised";
+"journal.tdlib.fatal.category.permission" = "access denied";
 "journal_entries_1" = "Journal entries: %1$@";
 "journal_file_1" = "Journal file: %1$@";
 "keep_files_for" = "Keep files for";
@@ -684,3 +689,16 @@
 
 "sticker_unsupported_features" = "Sticker uses unsupported features; sending skipped";
 "sticker_conversion_failed" = "Sticker conversion failed; sending skipped";
+
+// Start readiness and unconfirmed delivery.
+"routes_did_not_open_before_the_timeout" = "routes did not open before the timeout";
+"start_waiting_1" = "Starting: %1$@";
+"start_waiting_for_the_max_page" = "waiting for the MAX page to load";
+"start_waiting_for_the_max_group_list" = "waiting for the MAX group list";
+"start_waiting_for_telegram_groups" = "waiting for Telegram groups";
+"start_waiting_for_max_routes" = "waiting for MAX routes to become ready";
+"route_1_delivery_unconfirmed_check_before_retry" = "Route %1$@: delivery is unconfirmed; check the message in MAX before retrying.";
+"delivery_unconfirmed_check_before_retry" = "delivery unconfirmed, check before retrying";
+"route_1_max_rejected_the_send" = "Route %1$@: send failed — MAX rejected the message.";
+"confirmed_not_delivered_retry" = "Checked: not delivered — retry";
+"confirmed_delivered_remove" = "Checked: delivered — remove";

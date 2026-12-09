@@ -42,6 +42,9 @@ private final class RecoveryMax: MaxWeb {
     var failConfigures = 0
     var disableDelay: Duration?
     var failingChats: Set<String> = []
+    /// Thrown instead of a confirmed rejection; the host must treat such a
+    /// failure as an unproven delivery outcome.
+    var uncertainError: Error?
 
     override var websiteDataStore: WKWebsiteDataStore { fixtureStore }
     private let fixtureStore = WKWebsiteDataStore.nonPersistent()
@@ -59,7 +62,10 @@ private final class RecoveryMax: MaxWeb {
         configurations.append((chats, run))
     }
     override func sendAccount(chat: String, text: String, run: UUID) async throws {
-        if failingChats.contains(chat) { throw Failure.rejected }
+        if failingChats.contains(chat) {
+            if let uncertainError { throw uncertainError }
+            throw MaxWeb.AccountSendError.rejected
+        }
         submittedTexts.append((chat, text, run))
     }
     var groupResult = AccountGroupFixtures.maxGroups(4)
@@ -115,6 +121,7 @@ final class AccountRecoveryTests: XCTestCase {
             return session
         }
         model.account.standaloneIsRunning = { false }
+        model.account.maxResumePolicy = MAXResumePolicy(maxAttempts: 3, baseDelay: 0.01, maxDelay: 0.02)
         model.account.initialize()
         return (model, max, transport, session, journal)
     }
@@ -339,11 +346,13 @@ final class AccountRecoveryTests: XCTestCase {
         await waitFor { !account.running && !account.transitioning }
         XCTAssertEqual(account.phase, .waiting)
         XCTAssertTrue(account.activePairIDs.isEmpty)
+        XCTAssertTrue(account.maxResumePending, "a transient disconnect keeps the work intent")
+        XCTAssertEqual(account.maxResumeAttempts, 0, "no attempt is spent before MAX is ready")
 
         max.failConfigures = 1
-        account.recoveryPolicy = AccountRecoveryPolicy(maxAttempts: 2, baseDelay: 1, maxDelay: 1)
+        account.maxResumePolicy = MAXResumePolicy(maxAttempts: 2, baseDelay: 0.2, maxDelay: 0.2)
         model.receive(["kind": "ready", "groups": []])
-        await waitFor { account.recoveryAttempt == 1 }
+        await waitFor { account.maxResumeAttempts == 1 }
         XCTAssertEqual(account.phase, .recovering)
         XCTAssertTrue(account.activePairIDs.isEmpty)
         await waitFor { account.phase == .running }
@@ -384,6 +393,8 @@ final class AccountRecoveryTests: XCTestCase {
         await waitFor { !model.account.running }
         XCTAssertFalse(model.account.running)
         XCTAssertTrue(journal.entries.contains { $0.event == .stopped(.maxDisconnected) })
+        XCTAssertTrue(model.account.maxResumePending)
+        XCTAssertEqual(model.account.maxResumeAttempts, 0, "waiting for ready spends nothing")
 
         // One second later the socket is authenticated again.
         model.receive(["kind": "ready", "groups": []])
@@ -393,9 +404,8 @@ final class AccountRecoveryTests: XCTestCase {
         XCTAssertNotEqual(max.lastRun, firstRun, "recovery must use a fresh run")
         let rearms = max.configurations.filter { $0.run != nil && $0.chats == ["-2001", "-2002"] }
         XCTAssertGreaterThanOrEqual(rearms.count, 2, "both routes must be re-armed")
-        XCTAssertTrue(journal.entries.contains { $0.event == .recovery(.waiting) })
         XCTAssertTrue(journal.entries.contains { $0.event == .recovery(.attempt) })
-        XCTAssertTrue(journal.entries.contains { $0.event == .recovery(.success) })
+        XCTAssertEqual(model.account.maxResumeAttempts, 0, "a successful resume clears the budget")
         await model.account.stop()
         model.account.shutdown()
     }
@@ -455,6 +465,45 @@ final class AccountRecoveryTests: XCTestCase {
         model.account.shutdown()
     }
 
+    /// An uncertain Telegram→MAX delivery survives the automatic reconnect:
+    /// the route reopens, but the retained item is never resent without a
+    /// human decision. Repeated `ready` events must not create duplicates.
+    func testUncertainDeliverySurvivesReconnectAndWaitsForHumanDecision() async throws {
+        let (model, max, _, session, journal) = make()
+        defer { model.account.shutdown() }
+        await authorize(session)
+        await pair(model)
+        await model.account.start()
+        guard model.account.running else { XCTFail(model.account.status); return }
+
+        max.failingChats = ["-2001"]
+        max.uncertainError = NSError(domain: WKError.errorDomain,
+                                     code: WKError.Code.javaScriptExceptionOccurred.rawValue)
+        session.processIncoming(tgText(id: 51, chat: "-1001", text: "uncertain"))
+        await waitFor { model.account.deliveryUncertain == [true, false] }
+        XCTAssertTrue(journal.entries.contains {
+            $0.event == .routeSend(route: .init(position: 1), direction: .toMAX, result: .deliveryUncertain)
+        })
+
+        max.failingChats = []
+        model.receive(["kind": "disconnected"])
+        await waitFor { !model.account.running }
+        model.receive(["kind": "ready", "groups": []])
+        model.receive(["kind": "ready", "groups": []])
+        await waitFor { model.account.running }
+        XCTAssertEqual(model.account.deliveryUncertain, [true, false])
+        XCTAssertEqual(model.account.activePairIDs.count, 1, "only the held route is not marked active")
+        XCTAssertTrue(max.submittedTexts.isEmpty, "uncertain delivery is never retried after reconnect")
+        let rearms = max.configurations.filter { $0.run != nil }
+        XCTAssertEqual(rearms.count, 2, "initial start + exactly one re-arm")
+
+        model.account.retryUncertainDelivery(index: 0)
+        await waitFor { max.submittedTexts.count == 1 }
+        XCTAssertEqual(max.submittedTexts.first?.text.contains("uncertain"), true)
+        XCTAssertEqual(model.account.deliveryUncertain, [false, false])
+        await model.account.stop()
+    }
+
     func testRepeatedReadyStartsOnlyOneRecovery() async throws {
         let (model, max, _, _, _) = await startAndDisconnect()
         model.receive(["kind": "ready", "groups": []])
@@ -464,7 +513,7 @@ final class AccountRecoveryTests: XCTestCase {
         try? await Task.sleep(for: .milliseconds(150))
         let rearms = max.configurations.filter { $0.run != nil && $0.chats == ["-2001", "-2002"] }
         XCTAssertEqual(rearms.count, 2, "initial start + exactly one re-arm")
-        XCTAssertLessThanOrEqual(model.account.recoveryAttempt, 1)
+        XCTAssertEqual(model.account.maxResumeAttempts, 0)
         await model.account.stop()
         model.account.shutdown()
     }
@@ -472,9 +521,9 @@ final class AccountRecoveryTests: XCTestCase {
     func testManualStopCancelsIntentAndPendingRetry() async throws {
         let (model, max, _, _, journal) = await startAndDisconnect()
         max.failConfigures = 1
-        model.account.recoveryPolicy = AccountRecoveryPolicy(maxAttempts: 2, baseDelay: 1, maxDelay: 1)
+        model.account.maxResumePolicy = MAXResumePolicy(maxAttempts: 2, baseDelay: 1, maxDelay: 1)
         model.receive(["kind": "ready"])
-        await waitFor { model.account.recoveryAttempt == 1 && model.account.canEditPairs }
+        await waitFor { model.account.maxResumeAttempts == 1 && model.account.canEditPairs }
 
         let delegate = AppDelegate()
         let statusMenu = BridgeStatusMenu(model: model, appDelegate: delegate)
@@ -509,9 +558,9 @@ final class AccountRecoveryTests: XCTestCase {
     func testPairChangeCancelsIntentAndPendingRetry() async throws {
         let (model, max, _, _, _) = await startAndDisconnect()
         max.failConfigures = 1
-        model.account.recoveryPolicy = AccountRecoveryPolicy(maxAttempts: 2, baseDelay: 1, maxDelay: 1)
+        model.account.maxResumePolicy = MAXResumePolicy(maxAttempts: 2, baseDelay: 1, maxDelay: 1)
         model.receive(["kind": "ready"])
-        await waitFor { model.account.recoveryAttempt == 1 && model.account.canEditPairs }
+        await waitFor { model.account.maxResumeAttempts == 1 && model.account.canEditPairs }
         let first = try XCTUnwrap(model.account.pairs.first)
         XCTAssertTrue(model.account.savePair(id: first.id, maxID: "-2003", tgID: "-1001"))
         XCTAssertFalse(model.account.wantsRunning)
@@ -534,35 +583,255 @@ final class AccountRecoveryTests: XCTestCase {
         model.account.shutdown()
     }
 
-    func testFailedRearmIsBoundedAndClearsIntent() async throws {
+    func testFailedDisconnectRearmIsBoundedAndClearsIntent() async throws {
         let (model, max, _, _, journal) = await startAndDisconnect()
-        model.account.recoveryPolicy = AccountRecoveryPolicy(
+        model.account.maxResumePolicy = MAXResumePolicy(
             maxAttempts: 3, baseDelay: 0.01, maxDelay: 0.02)
         max.failConfigures = 99
         model.receive(["kind": "ready", "groups": []])
-        await waitFor { !model.account.wantsRunning }
+        await waitFor { !model.account.maxResumePending && model.account.phase == .error }
         XCTAssertFalse(model.account.running)
+        XCTAssertFalse(model.account.wantsRunning)
+        XCTAssertEqual(model.account.maxResumeAttempts, 0, "an exhausted budget is cleared")
         XCTAssertEqual(max.configurations.filter { $0.run != nil }.count, 1,
                        "failed re-arms never append a configuration")
-        XCTAssertEqual(model.account.recoveryAttempt, 0)
-        XCTAssertTrue(journal.entries.contains { $0.event == .recovery(.failure) })
-        XCTAssertTrue(journal.entries.contains { $0.event == .recovery(.cancel) })
+        XCTAssertTrue(journal.entries.contains { $0.event == .startFailed(.blocked) })
+        XCTAssertTrue(journal.entries.contains { $0.event == .recovery(.blocked) })
+
+        // Another authenticated ready must not restart the exhausted bridge.
+        model.receive(["kind": "ready", "groups": []])
+        try? await Task.sleep(for: .milliseconds(200))
+        XCTAssertFalse(model.account.running)
+        XCTAssertEqual(max.configurations.filter { $0.run != nil }.count, 1)
         model.account.shutdown()
     }
 
-    func testFailedRearmSucceedsOnLaterBoundedAttempt() async throws {
+    func testFailedDisconnectRearmSucceedsOnLaterBoundedAttempt() async throws {
         let (model, max, _, _, journal) = await startAndDisconnect()
-        model.account.recoveryPolicy = AccountRecoveryPolicy(
+        model.account.maxResumePolicy = MAXResumePolicy(
             maxAttempts: 4, baseDelay: 0.01, maxDelay: 0.02)
         max.failConfigures = 1
         model.receive(["kind": "ready", "groups": []])
         await waitFor { model.account.running }
         XCTAssertEqual(max.configurations.filter { $0.run != nil }.count, 2)
-        XCTAssertEqual(model.account.recoveryAttempt, 0)
-        XCTAssertTrue(journal.entries.contains { $0.event == .recovery(.failure) })
-        XCTAssertTrue(journal.entries.contains { $0.event == .recovery(.success) })
+        XCTAssertEqual(model.account.maxResumeAttempts, 0)
+        XCTAssertTrue(journal.entries.contains { $0.event == .recovery(.attempt) })
+        XCTAssertGreaterThanOrEqual(journal.entries.filter { $0.event == .startSucceeded }.count, 2)
         await model.account.stop()
         model.account.shutdown()
+    }
+
+    func testMAXAuthLossThenAuthenticatedReadyResumesWorkIntent() async throws {
+        let (model, max, _, session, journal) = make()
+        defer { model.account.shutdown() }
+        await authorize(session)
+        await pair(model)
+        await model.account.start()
+        guard model.account.running else { XCTFail(model.account.status); return }
+        let firstRun = max.lastRun
+        model.account.maxResumePolicy = MAXResumePolicy(
+            maxAttempts: 3, baseDelay: 0.01, maxDelay: 0.02)
+
+        model.receive(["kind": "login-error"])
+        await waitFor { !model.account.running && !model.account.wantsRunning }
+        XCTAssertTrue(model.account.maxResumePending)
+        XCTAssertEqual(model.account.maxResumeAttempts, 0)
+        XCTAssertTrue(journal.entries.contains { $0.event == .stopped(.maxAuthLost) })
+        let startsBefore = max.configurations.filter { $0.run != nil }.count
+
+        // MAX reconnects with an authenticated socket and a ready page.
+        model.receive(["kind": "ready", "groups": []])
+        await waitFor { model.account.running }
+
+        XCTAssertTrue(model.account.running)
+        XCTAssertFalse(model.account.maxResumePending)
+        XCTAssertEqual(model.account.maxResumeAttempts, 0)
+        XCTAssertNotEqual(max.lastRun, firstRun, "the resume must use a fresh run")
+        XCTAssertEqual(max.configurations.filter { $0.run != nil }.count, startsBefore + 1)
+        XCTAssertGreaterThanOrEqual(journal.entries.filter { $0.event == .startRequested }.count, 2)
+        XCTAssertGreaterThanOrEqual(journal.entries.filter { $0.event == .startSucceeded }.count, 2)
+        XCTAssertTrue(journal.entries.contains { $0.event == .recovery(.attempt) })
+        await model.account.stop()
+    }
+
+    /// A MAX navigation reset is an automatic stop too: it must keep the work
+    /// intent and resume on the next authenticated ready with a fresh run.
+    func testNavigationResetThenReadyResumesWorkIntent() async throws {
+        let (model, max, _, session, journal) = make()
+        defer { model.account.shutdown() }
+        await authorize(session)
+        await pair(model)
+        await model.account.start()
+        guard model.account.running else { XCTFail(model.account.status); return }
+        let firstRun = max.lastRun
+
+        model.receive(["kind": "nav", "stage": "start"])
+        await waitFor { !model.account.running && !model.account.transitioning }
+        XCTAssertTrue(journal.entries.contains { $0.event == .stopped(.maxNavigationReset) })
+        XCTAssertTrue(model.account.maxResumePending)
+        XCTAssertEqual(model.account.maxResumeAttempts, 0, "waiting for ready spends nothing")
+
+        model.receive(["kind": "ready", "groups": []])
+        await waitFor { model.account.running }
+        XCTAssertFalse(model.account.maxResumePending)
+        XCTAssertEqual(model.account.maxResumeAttempts, 0)
+        XCTAssertNotEqual(max.lastRun, firstRun, "the resume must use a fresh run")
+        XCTAssertEqual(max.configurations.filter { $0.run != nil }.count, 2)
+        XCTAssertTrue(journal.entries.contains { $0.event == .recovery(.attempt) })
+        await model.account.stop()
+    }
+
+    func testManualStopWinsOverPendingMAXResume() async throws {
+        let (model, max, _, session, journal) = make()
+        defer { model.account.shutdown() }
+        await authorize(session)
+        await pair(model)
+        await model.account.start()
+        guard model.account.running else { XCTFail(model.account.status); return }
+        model.account.maxResumePolicy = MAXResumePolicy(
+            maxAttempts: 3, baseDelay: 0.2, maxDelay: 0.2)
+        model.receive(["kind": "login-error"])
+        await waitFor { !model.account.running && model.account.maxResumePending }
+        model.receive(["kind": "ready", "groups": []])
+        XCTAssertTrue(model.account.maxResumePending, "reconnect schedules the bounded retry")
+
+        // The human stops the bridge while the retry is still delayed.
+        await model.account.stop()
+        XCTAssertFalse(model.account.running)
+        XCTAssertFalse(model.account.wantsRunning)
+        XCTAssertFalse(model.account.maxResumePending)
+        let startsAfterStop = max.configurations.filter { $0.run != nil }.count
+
+        try? await Task.sleep(for: .milliseconds(500))
+        XCTAssertFalse(model.account.running, "a user stop must never be undone by the retry")
+        XCTAssertEqual(max.configurations.filter { $0.run != nil }.count, startsAfterStop)
+        XCTAssertFalse(journal.entries.contains { $0.event == .recovery(.attempt) })
+    }
+
+    func testMAXResumeExhaustsBudgetAndStopsTrying() async throws {
+        let (model, max, _, session, journal) = make()
+        defer { model.account.shutdown() }
+        await authorize(session)
+        await pair(model)
+        await model.account.start()
+        guard model.account.running else { XCTFail(model.account.status); return }
+        model.account.maxResumePolicy = MAXResumePolicy(
+            maxAttempts: 2, baseDelay: 0.01, maxDelay: 0.02)
+        max.failConfigures = 99
+
+        model.receive(["kind": "login-error"])
+        await waitFor { !model.account.running && model.account.maxResumePending }
+        model.receive(["kind": "ready", "groups": []])
+        await waitFor {
+            !model.account.maxResumePending && model.account.maxResumeAttempts == 0
+                && model.account.phase == .error
+        }
+
+        XCTAssertFalse(model.account.running)
+        XCTAssertFalse(model.account.wantsRunning)
+        XCTAssertEqual(model.account.maxResumeAttempts, 0, "an exhausted budget is cleared")
+        XCTAssertTrue(journal.entries.contains { $0.event == .startFailed(.blocked) })
+        XCTAssertTrue(journal.entries.contains { $0.event == .recovery(.blocked) })
+        let starts = max.configurations.filter { $0.run != nil }.count
+        XCTAssertEqual(starts, 1, "failed resumes never append a run configuration")
+
+        // Another authenticated ready must not restart the exhausted bridge.
+        model.receive(["kind": "ready", "groups": []])
+        try? await Task.sleep(for: .milliseconds(250))
+        XCTAssertFalse(model.account.running)
+        XCTAssertEqual(max.configurations.filter { $0.run != nil }.count, starts)
+    }
+
+    func testRepeatedMAXLoginErrorWithoutNewReadyDoesNotLoop() async throws {
+        let (model, max, _, session, journal) = make()
+        defer { model.account.shutdown() }
+        await authorize(session)
+        await pair(model)
+        await model.account.start()
+        guard model.account.running else { XCTFail(model.account.status); return }
+        model.account.maxResumePolicy = MAXResumePolicy(
+            maxAttempts: 3, baseDelay: 0.05, maxDelay: 0.05)
+
+        model.receive(["kind": "login-error"])
+        await waitFor { !model.account.running && model.account.maxResumePending }
+        let starts = max.configurations.filter { $0.run != nil }.count
+
+        // No new authenticated ready: a repeated rejection changes nothing.
+        model.receive(["kind": "login-error"])
+        try? await Task.sleep(for: .milliseconds(250))
+        XCTAssertFalse(model.account.running)
+        XCTAssertTrue(model.account.maxResumePending)
+        XCTAssertEqual(model.account.maxResumeAttempts, 0)
+        XCTAssertEqual(max.configurations.filter { $0.run != nil }.count, starts)
+        XCTAssertFalse(journal.entries.contains { $0.event == .recovery(.attempt) })
+
+        // Only a confirmed reconnect spends the first attempt.
+        model.receive(["kind": "ready", "groups": []])
+        await waitFor { model.account.running }
+        XCTAssertEqual(model.account.maxResumeAttempts, 0)
+        XCTAssertEqual(max.configurations.filter { $0.run != nil }.count, starts + 1)
+        await model.account.stop()
+    }
+
+    func testMAXAuthLossReadyLoginErrorFlapExhaustsWithoutStart() async throws {
+        let (model, max, _, session, journal) = make()
+        defer { model.account.shutdown() }
+        await authorize(session)
+        await pair(model)
+        await model.account.start()
+        guard model.account.running else { XCTFail(model.account.status); return }
+        model.account.maxResumePolicy = MAXResumePolicy(
+            maxAttempts: 3, baseDelay: 0.3, maxDelay: 0.3)
+
+        model.receive(["kind": "login-error"])
+        await waitFor { !model.account.running && model.account.maxResumePending }
+        let starts = max.configurations.filter { $0.run != nil }.count
+
+        // MAX keeps flapping authenticated-ready → loginError before the
+        // delayed start can run. Every confirmed ready spends one attempt, so
+        // this ends in the visible refusal instead of an endless loop.
+        for _ in 0..<3 {
+            await waitFor { !model.account.transitioning }
+            model.receive(["kind": "ready", "groups": []])
+            model.receive(["kind": "login-error"])
+        }
+        await waitFor { !model.account.maxResumePending }
+        XCTAssertFalse(model.account.running)
+        XCTAssertEqual(model.account.phase, .error)
+        XCTAssertTrue(journal.entries.contains { $0.event == .startFailed(.blocked) })
+        XCTAssertFalse(journal.entries.contains { $0.event == .recovery(.attempt) },
+                       "no delayed attempt actually ran")
+        XCTAssertEqual(max.configurations.filter { $0.run != nil }.count, starts)
+    }
+
+    func testManualStartSupersedesPendingMAXResumeWithoutDuplicates() async throws {
+        let (model, max, _, session, journal) = make()
+        defer { model.account.shutdown() }
+        await authorize(session)
+        await pair(model)
+        await model.account.start()
+        guard model.account.running else { XCTFail(model.account.status); return }
+        model.account.maxResumePolicy = MAXResumePolicy(
+            maxAttempts: 3, baseDelay: 0.2, maxDelay: 0.2)
+
+        model.receive(["kind": "login-error"])
+        await waitFor { !model.account.running && model.account.maxResumePending }
+        model.receive(["kind": "ready", "groups": []])
+        await waitFor { !model.account.transitioning }
+        XCTAssertTrue(model.account.maxResumePending)
+
+        // A simultaneous human start wins and cancels the delayed retry.
+        await model.account.start()
+        XCTAssertTrue(model.account.running)
+        XCTAssertFalse(model.account.maxResumePending)
+
+        try? await Task.sleep(for: .milliseconds(500))
+        XCTAssertTrue(model.account.running)
+        XCTAssertEqual(max.configurations.filter { $0.run != nil }.count, 2,
+                       "exactly the initial run plus the manual start")
+        XCTAssertFalse(journal.entries.contains { $0.event == .recovery(.attempt) },
+                       "a manual start is not a recovery attempt")
+        await model.account.stop()
     }
 
     func testStaleCallbacksNeverReviveRetiredRun() async throws {
@@ -838,7 +1107,10 @@ final class AccountRecoveryTests: XCTestCase {
         XCTAssertNil(account.maxAvailability.count, "The retired socket result must be ignored")
         try max.completeGroups(3, with: .success(AccountGroupFixtures.maxGroups(2)))
         await waitFor { account.maxAvailability.count == 2 }
-        XCTAssertTrue(max.configurations.isEmpty)
+        // The disconnect expressed a fresh work intent (the second manual
+        // start), so the next authenticated ready resumes exactly once.
+        await waitFor { account.running }
+        XCTAssertEqual(max.configurations.filter { $0.run != nil }.count, 1)
         XCTAssertEqual(transport.groupRequests.count, 2)
     }
 
@@ -985,5 +1257,146 @@ final class AccountRecoveryTests: XCTestCase {
         XCTAssertTrue(model.maxReady)
         XCTAssertFalse(model.account.running)
         XCTAssertEqual(max.lastRun, run)
+    }
+
+    // MARK: - MAX page readiness watchdog
+
+    /// RED→GREEN: an automatic MAX disconnect that leaves the page's JS world
+    /// dead posts `disconnected` repeatedly but never a new authenticated
+    /// `ready`. The watchdog must reload the page through the bounded
+    /// WebKit-recovery path so the relay can reconnect and the existing
+    /// bounded start can resume both routes.
+    func testReadinessWatchdogReloadsDeadMAXPage() async throws {
+        let (model, max, _, session, journal) = make()
+        defer { model.account.shutdown() }
+        model.sleepBeforeMAXProcessRetry = { _ in }
+        model.account.maxPageWatchdogPolicy = MAXPageWatchdogPolicy(
+            readyTimeout: 0.05, maxReloads: 3, window: 600)
+        await authorize(session)
+        await pair(model)
+        await model.account.start()
+        guard model.account.running else { XCTFail(model.account.status); return }
+        XCTAssertEqual(max.loads, 0)
+
+        model.receive(["kind": "disconnected"])
+        await waitFor { !model.account.running }
+        // No ready is ever posted; the watchdog must reload exactly once.
+        await waitFor { max.loads == 1 }
+        XCTAssertTrue(model.account.maxResumePending)
+        XCTAssertEqual(model.account.maxPageWatchdogReloads, 1)
+        XCTAssertTrue(journal.entries.contains { $0.event == .recovery(.maxPageRetryScheduled) })
+        XCTAssertTrue(journal.entries.contains { $0.event == .recovery(.maxPageRetryAttempt) })
+
+        // The reloaded page authenticates: the pre-existing bounded start
+        // resumes both routes on a fresh run.
+        let startsBefore = max.configurations.filter { $0.run != nil }.count
+        model.receive(["kind": "ready", "groups": []])
+        await waitFor { model.account.running }
+        XCTAssertFalse(model.account.maxResumePending)
+        XCTAssertEqual(model.account.maxPageWatchdogReloads, 0, "a ready starts a fresh reload budget")
+        XCTAssertEqual(max.configurations.filter { $0.run != nil }.count, startsBefore + 1)
+        XCTAssertEqual(max.configurations.filter { $0.run != nil && $0.chats == ["-2001", "-2002"] }.count,
+                       2, "both routes are re-armed")
+        await model.account.stop()
+    }
+
+    func testReadinessWatchdogDoesNotReloadWhenReadyArrivesInTime() async {
+        let (model, max, _, session, _) = make()
+        defer { model.account.shutdown() }
+        model.account.maxPageWatchdogPolicy = MAXPageWatchdogPolicy(
+            readyTimeout: 0.15, maxReloads: 3, window: 600)
+        await authorize(session)
+        await pair(model)
+        await model.account.start()
+        guard model.account.running else { XCTFail(model.account.status); return }
+
+        model.receive(["kind": "disconnected"])
+        await waitFor { !model.account.running }
+        model.receive(["kind": "ready", "groups": []])
+        await waitFor { model.account.running }
+        try? await Task.sleep(for: .milliseconds(300))
+        XCTAssertEqual(max.loads, 0, "a live authenticated ready must never be reloaded over")
+        XCTAssertFalse(model.account.maxPageWatchdogActive)
+        await model.account.stop()
+    }
+
+    func testReadinessWatchdogDoesNotReloadAfterManualStop() async {
+        let (model, max, _, session, journal) = make()
+        defer { model.account.shutdown() }
+        model.account.maxPageWatchdogPolicy = MAXPageWatchdogPolicy(
+            readyTimeout: 0.05, maxReloads: 3, window: 600)
+        await authorize(session)
+        await pair(model)
+        await model.account.start()
+        guard model.account.running else { XCTFail(model.account.status); return }
+
+        model.receive(["kind": "disconnected"])
+        await waitFor { !model.account.running }
+        await model.account.stop()
+        XCTAssertFalse(model.account.maxResumePending)
+        XCTAssertFalse(model.account.maxPageWatchdogActive)
+        try? await Task.sleep(for: .milliseconds(200))
+        XCTAssertEqual(max.loads, 0, "a manual stop must cancel the pending reload")
+        XCTAssertFalse(journal.entries.contains { $0.event == .recovery(.maxPageRetryScheduled) })
+    }
+
+    func testReadinessWatchdogExhaustsReloadBudgetAndBlocks() async {
+        let (model, max, _, session, journal) = make()
+        defer { model.account.shutdown() }
+        model.sleepBeforeMAXProcessRetry = { _ in }
+        model.account.maxPageWatchdogPolicy = MAXPageWatchdogPolicy(
+            readyTimeout: 0.02, maxReloads: 2, window: 600)
+        await authorize(session)
+        await pair(model)
+        await model.account.start()
+        guard model.account.running else { XCTFail(model.account.status); return }
+
+        model.receive(["kind": "disconnected"])
+        await waitFor { !model.account.running }
+        await waitFor { model.account.phase == .error }
+        XCTAssertEqual(max.loads, 2, "no more than the bounded reload budget")
+        XCTAssertFalse(model.account.maxResumePending)
+        XCTAssertFalse(model.account.wantsRunning)
+        XCTAssertTrue(model.account.maxPageRecoveryBlocked)
+        XCTAssertTrue(journal.entries.contains { $0.event == .recovery(.blocked) })
+        XCTAssertTrue(journal.entries.contains { $0.event == .startFailed(.blocked) })
+
+        try? await Task.sleep(for: .milliseconds(150))
+        XCTAssertEqual(max.loads, 2, "an exhausted watchdog must stop reloading")
+
+        // A later authenticated ready must not revive the exhausted bridge.
+        model.receive(["kind": "ready", "groups": []])
+        try? await Task.sleep(for: .milliseconds(200))
+        XCTAssertFalse(model.account.running)
+        XCTAssertEqual(max.loads, 2)
+        await model.account.stop()
+    }
+
+    func testRepeatedDisconnectedDoesNotRestartWatchdogOrDuplicateReloads() async {
+        let (model, max, _, session, journal) = make()
+        defer { model.account.shutdown() }
+        model.sleepBeforeMAXProcessRetry = { _ in }
+        model.account.maxPageWatchdogPolicy = MAXPageWatchdogPolicy(
+            readyTimeout: 0.3, maxReloads: 3, window: 600)
+        await authorize(session)
+        await pair(model)
+        await model.account.start()
+        guard model.account.running else { XCTFail(model.account.status); return }
+
+        model.receive(["kind": "disconnected"])
+        await waitFor { !model.account.running }
+        // relay.js repeats `disconnected` about every 36 s; simulate two
+        // repeats inside the watchdog window.
+        try? await Task.sleep(for: .milliseconds(150))
+        model.receive(["kind": "disconnected"])
+        model.receive(["kind": "disconnected"])
+
+        // Fires from the original arm time, not from the repeats.
+        await waitFor({ max.loads == 1 }, timeout: 0.25)
+        XCTAssertEqual(max.loads, 1)
+        XCTAssertEqual(journal.entries.filter { $0.event == .recovery(.maxPageRetryScheduled) }.count, 1)
+        try? await Task.sleep(for: .milliseconds(100))
+        XCTAssertEqual(max.loads, 1, "a repeat must not schedule a second reload")
+        await model.account.stop()
     }
 }

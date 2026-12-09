@@ -392,6 +392,7 @@ enum MaxPageLoad: Equatable {
         self.accountEnabled = useAccount
         self.experimentalEnabled = experimentalEnabled ?? ExperimentalTwoRoutes.isRequested()
         self.eventLog = eventLog ?? EventLog()
+        let ownsRealMAX = max == nil
         self.max = max ?? MaxWeb()
         self.max.accountGroupDiscovery = useAccount
         self.account = AccountTwoRouteBridge(defaults: defaults, max: self.max,
@@ -399,6 +400,22 @@ enum MaxPageLoad: Equatable {
                                              secretStore: accountSecretStore)
         self.account.setEnabled(useAccount)
         self.account.maxReadyProvider = { [weak self] in self?.maxReady ?? false }
+        if ownsRealMAX {
+            // Synthetic tests supply their own MaxWeb and leave the provider
+            // nil (immediately ready). Production must prove the real page,
+            // socket and group state before a start can claim success.
+            self.account.maxRouteReadinessProvider = { [weak self] chats, run in
+                guard let self else { return .failed }
+                return await self.max.accountRoutesReady(chats: chats, run: run)
+                    ? .ready : .waiting(.maxRoutes)
+            }
+        }
+        // The account bridge's readiness watchdog asks for the same bounded
+        // page reload a WebKit process crash uses. It only reloads an
+        // automatic stop whose MAX page never re-authenticated.
+        self.account.maxPageRecoveryRequest = { [weak self] in
+            self?.reloadAccountMAXPageAfterReadinessWatchdog() ?? .unavailable
+        }
         self.max.onMessage = { [weak self] data in
             self?.receive(data)
         }
@@ -566,14 +583,42 @@ enum MaxPageLoad: Equatable {
         }
         account.noteMAXState(.disconnected)
         recoveringTerminatedMAX = true
+        scheduleMAXPageRecovery()
+    }
 
+    /// The account bridge's bounded readiness watchdog detected an automatic
+    /// MAX stop whose page never reported a new authenticated `ready` (its JS
+    /// world died with the socket). Reuse the same bounded reload scheduler as
+    /// a WebKit process crash: the relay reconnects and posts `ready`, after
+    /// which the existing bounded start resumes the routes. `.busy` means a
+    /// reload is already pending; `.unavailable` means no automatic reload is
+    /// possible (sign-in rejected, diagnostic launch, budget exhausted).
+    func reloadAccountMAXPageAfterReadinessWatchdog() -> MAXPageRecoveryOutcome {
+        guard accountEnabled, !terminating, !voiceIDRangeDiagnostic,
+              !StickerSessionDiagnostic.isRequested(), !maxReady, !maxAuthRejected,
+              maxPageLoad != .recoveryExhausted, maxPageLoad != .recoveryCancelled else {
+            return .unavailable
+        }
+        guard maxProcessRetryTask == nil else { return .busy }
+        guard scheduleMAXPageRecovery() else { return .unavailable }
+        // Report a restored page through the same `maxPageRecovered` path once
+        // the relay authenticates again.
+        recoveringTerminatedMAX = true
+        return .scheduled
+    }
+
+    /// Shared bounded reload scheduler used by a WebKit process crash and by
+    /// the account readiness watchdog. Schedule only; the caller owns the
+    /// decision to stop the bridge first.
+    @discardableResult
+    private func scheduleMAXPageRecovery() -> Bool {
         let cutoff = ContinuousClock.now - .seconds(300)
         recentMAXProcessRetries.removeAll { $0 <= cutoff }
         let delays = Self.maxProcessRetryDelays
         guard maxProcessRetryAttempts < delays.count, recentMAXProcessRetries.count < 6 else {
             maxPageLoad = .recoveryExhausted
             account.noteMAXPageRecovery(.maxPageRetryExhausted)
-            return
+            return false
         }
         let delay = delays[maxProcessRetryAttempts]
         let attempt = maxProcessRetryAttempts + 1
@@ -589,6 +634,7 @@ enum MaxPageLoad: Equatable {
             self.account.noteMAXPageRecovery(.maxPageRetryAttempt)
             self.reloadAccountMAXPage(.recovering(attempt: attempt, waiting: false))
         }
+        return true
     }
 
     func receive(_ data: [String: Any]) {

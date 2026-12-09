@@ -1,4 +1,7 @@
 import Foundation
+import Darwin
+import WebKit
+import TelegramAccountCore
 
 /// Дurable, content-free journal for the `--experimental-account-two-routes`
 /// experiment. It deliberately reuses the safe rotating JSONL storage design of
@@ -55,6 +58,9 @@ final class AccountTwoRoutesJournal: ObservableObject {
         case noSession
         case configureFailed
         case routesRejected
+        /// All configuration calls returned, but the routes never proved they
+        /// were open (page/groups/socket) before the bounded wait expired.
+        case readinessTimeout
         case unknown
 
         var displayText: String {
@@ -63,7 +69,26 @@ final class AccountTwoRoutesJournal: ObservableObject {
             case .noSession: return L10n.text("tdlib_session_unavailable")
             case .configureFailed: return L10n.text("could_not_configure_max")
             case .routesRejected: return L10n.text("routes_unconfirmed")
+            case .readinessTimeout: return L10n.text("routes_did_not_open_before_the_timeout")
             case .unknown: return L10n.text("unknown_reason_details_hidden")
+            }
+        }
+    }
+
+    /// Typed reason why `startSucceeded` is still withheld. Only fixed codes
+    /// are journaled; the human text is rendered by the UI.
+    enum StartPending: String, Codable, CaseIterable {
+        case maxPage
+        case maxGroups
+        case telegramGroups
+        case maxRoutes
+
+        var displayText: String {
+            switch self {
+            case .maxPage: return L10n.text("start_waiting_for_the_max_page")
+            case .maxGroups: return L10n.text("start_waiting_for_the_max_group_list")
+            case .telegramGroups: return L10n.text("start_waiting_for_telegram_groups")
+            case .maxRoutes: return L10n.text("start_waiting_for_max_routes")
             }
         }
     }
@@ -256,12 +281,16 @@ final class AccountTwoRoutesJournal: ObservableObject {
         case skippedEmpty
         case skippedDuplicate
         case skipped
+        /// The send attempt ended without proof of either delivery or
+        /// non-delivery. The item stays queued until a human decides.
+        case deliveryUncertain
 
         var displayText: String {
             switch self {
             case .success: return L10n.text("confirmed")
             case .failure: return L10n.text("send_failed")
             case .timeout: return L10n.text("send_timed_out")
+            case .deliveryUncertain: return L10n.text("delivery_unconfirmed_check_before_retry")
             case .skippedMedia: return L10n.text("skipped_media")
             case .skippedAnimatedSticker: return L10n.text("skipped_unsupported_animated_sticker")
             case .skippedStickerUnsupported: return L10n.text("sticker_unsupported_features")
@@ -309,9 +338,141 @@ final class AccountTwoRoutesJournal: ObservableObject {
     }
     enum StickerStep: String { case validation, download, conversion }
 
+    /// Content-free record of a TDLib fatal error captured from
+    /// `td_set_log_fatal_error_callback` right before TDLib aborts (for
+    /// example on a failed binlog write). Only an allowlisted category, a
+    /// sanitized source basename and a bounded line ever reach the journal;
+    /// the callback message and full paths never do.
+    struct TDLibFatal: Equatable, Hashable {
+        enum Category: String, CaseIterable {
+            case disk
+            case io
+            case permission
+            case other
+
+            var displayText: String { L10n.text("journal.tdlib.fatal.category.\(rawValue)") }
+        }
+
+        let category: Category
+        /// Basename only, e.g. `Binlog.cpp`; nil when no location was parsed.
+        let source: String?
+        /// Bounded 1-based line; nil when absent or out of range.
+        let line: Int?
+
+        init(category: Category, source: String? = nil, line: Int? = nil) {
+            self.category = category
+            self.source = Self.sanitizedBasename(source)
+            self.line = line.flatMap { (1...999_999).contains($0) ? $0 : nil }
+        }
+
+        /// Map the core's diagnostic onto the journal's allowlist.
+        init(_ diagnostic: TDLibFatalDiagnostic) {
+            self.init(category: Category(rawValue: diagnostic.category.rawValue) ?? .other,
+                      source: diagnostic.source, line: diagnostic.line)
+        }
+
+        /// `tdlibFatal.<category>.<line|0>.<basename|_>`. The basename is last so
+        /// its dots stay unambiguous; every part is re-validated on load.
+        var code: String {
+            "tdlibFatal.\(category.rawValue).\(line.map(String.init) ?? "0").\(source ?? "_")"
+        }
+
+        static func parse(codeValue: String) -> TDLibFatal? {
+            let parts = codeValue.split(separator: ".", maxSplits: 2, omittingEmptySubsequences: false)
+            guard parts.count == 3, let category = Category(rawValue: String(parts[0])) else { return nil }
+            let lineToken = String(parts[1])
+            let line: Int?
+            if lineToken == "0" {
+                line = nil
+            } else if let number = Int(lineToken), lineToken == String(number),
+                      (1...999_999).contains(number) {
+                line = number
+            } else {
+                return nil
+            }
+            let sourceToken = String(parts[2])
+            let source: String?
+            if sourceToken == "_" {
+                source = nil
+            } else {
+                guard let valid = sanitizedBasename(sourceToken) else { return nil }
+                source = valid
+            }
+            return TDLibFatal(category: category, source: source, line: line)
+        }
+
+        var displayText: String {
+            L10n.text("journal.tdlib.fatal", category.displayText,
+                      source ?? "-", line.map(String.init) ?? "-")
+        }
+
+        private static func sanitizedBasename(_ raw: String?) -> String? {
+            guard let value = raw, !value.isEmpty,
+                  value.utf8.count <= TDLibFatalDiagnostic.maxSourceLength else { return nil }
+            let allowed: (Character) -> Bool = { character in
+                character.isASCII && (character.isLetter || character.isNumber
+                    || character == "_" || character == "+" || character == "-" || character == ".")
+            }
+            guard value.allSatisfy(allowed), !value.contains(".."),
+                  value.first != ".", value.last != "." else { return nil }
+            guard Self.sourceExtensions.contains(where: { value.hasSuffix($0) }) else { return nil }
+            return value
+        }
+
+        private static let sourceExtensions = [".cpp", ".hpp", ".cxx", ".cc", ".mm", ".h", ".c"]
+    }
+
+    /// Identifies the Swift → WebKit call even when JavaScript never starts.
+    /// No NSError descriptions, userInfo, arbitrary domains or codes are stored.
+    enum MAXSendOperation: String, CaseIterable {
+        case text, caption, photo, video, videoNote, voice, file
+
+        init(kind: MaxMediaKind) {
+            switch kind {
+            case .photo: self = .photo
+            case .video: self = .video
+            case .videoNote: self = .videoNote
+            case .voice: self = .voice
+            case .file: self = .file
+            }
+        }
+    }
+
+    enum MAXSendFailure: String, CaseIterable {
+        case rejected, timeout, offline, network, cancelled
+        case webkitProcessTerminated, webkitInvalidated, webkitJavaScriptException, webkit
+        case other
+
+        init(error: Error) {
+            if error is MaxWeb.AccountSendError { self = .rejected; return }
+            if error is CancellationError { self = .cancelled; return }
+            let ns = error as NSError
+            switch ns.domain {
+            case NSURLErrorDomain:
+                switch ns.code {
+                case NSURLErrorTimedOut: self = .timeout
+                case NSURLErrorNotConnectedToInternet: self = .offline
+                case NSURLErrorCancelled: self = .cancelled
+                default: self = .network
+                }
+            case WKError.errorDomain:
+                switch WKError.Code(rawValue: ns.code) {
+                case .webContentProcessTerminated: self = .webkitProcessTerminated
+                case .webViewInvalidated: self = .webkitInvalidated
+                case .javaScriptExceptionOccurred: self = .webkitJavaScriptException
+                default: self = .webkit
+                }
+            default: self = .other
+            }
+        }
+    }
+
     enum Event: Codable, Equatable, Hashable {
         case appAccountModeStart
         case startRequested
+        /// `startSucceeded` is deliberately absent while any route is not
+        /// proven open; this records the fixed waiting reason instead.
+        case startWaiting(StartPending)
         case startSucceeded
         case startFailed(StartFailure)
         case stopped(StopReason)
@@ -323,6 +484,9 @@ final class AccountTwoRoutesJournal: ObservableObject {
         case recovery(Recovery)
         case stickerDiagnostic(route: Route, format: StickerFormat, step: StickerStep, failure: StickerFailure)
         case routeSend(route: Route, direction: Direction, result: SendResult)
+        case maxSendFailure(route: Route, operation: MAXSendOperation, failure: MAXSendFailure)
+        /// Content-free TDLib fatal diagnostic written from the abort path.
+        case tdlibFatal(TDLibFatal)
         /// Safe sink for anything unrecognised: never carries raw input.
         case unknown
 
@@ -330,6 +494,7 @@ final class AccountTwoRoutesJournal: ObservableObject {
             switch self {
             case .appAccountModeStart: return L10n.text("telegram_account_mode_launched_with_the_bridge")
             case .startRequested: return L10n.text("bridge_start_requested")
+            case .startWaiting(let reason): return L10n.text("start_waiting_1", reason.displayText)
             case .startSucceeded: return L10n.text("routes_opened")
             case .startFailed(let reason): return L10n.text("could_not_start_1", reason.displayText)
             case .stopped(let reason): return L10n.text("stopped_1", reason.displayText)
@@ -341,8 +506,11 @@ final class AccountTwoRoutesJournal: ObservableObject {
             case .recovery(let kind): return kind.displayText
             case .stickerDiagnostic(let route, let format, let step, let failure):
                 return "\(route.label) · Telegram → MAX · \(format.rawValue) · \(step.rawValue) · \(failure.rawValue)"
+            case .maxSendFailure(let route, let operation, let failure):
+                return "\(route.label) · Telegram → MAX · \(operation.rawValue) · \(failure.rawValue)"
             case .routeSend(let route, let direction, let result):
                 return L10n.text("journal.route.result", route.label, direction.title, result.displayText)
+            case .tdlibFatal(let fatal): return fatal.displayText
             case .unknown: return L10n.text("unknown_event_details_hidden")
             }
         }
@@ -351,6 +519,7 @@ final class AccountTwoRoutesJournal: ObservableObject {
             switch self {
             case .appAccountModeStart: return "appAccountModeStart"
             case .startRequested: return "startRequested"
+            case .startWaiting(let reason): return "startWaiting.\(reason.rawValue)"
             case .startSucceeded: return "startSucceeded"
             case .startFailed(let reason): return "startFailed.\(reason.rawValue)"
             case .stopped(let reason): return "stopped.\(reason.rawValue)"
@@ -362,8 +531,11 @@ final class AccountTwoRoutesJournal: ObservableObject {
             case .recovery(let kind): return "recovery.\(kind.rawValue)"
             case .stickerDiagnostic(let route, let format, let step, let failure):
                 return "stickerDiagnostic.\(route.rawValue).\(format.rawValue).\(step.rawValue).\(failure.rawValue)"
+            case .maxSendFailure(let route, let operation, let failure):
+                return "maxSendFailure.\(route.rawValue).\(operation.rawValue).\(failure.rawValue)"
             case .routeSend(let route, let direction, let result):
                 return "routeSend.\(route.rawValue).\(direction.rawValue).\(result.rawValue)"
+            case .tdlibFatal(let fatal): return fatal.code
             case .unknown: return "unknown"
             }
         }
@@ -388,6 +560,9 @@ final class AccountTwoRoutesJournal: ObservableObject {
             }
             if let value = suffix("startFailed.") {
                 return .startFailed(StartFailure(rawValue: value) ?? .unknown)
+            }
+            if let value = suffix("startWaiting.") {
+                return StartPending(rawValue: value).map(Event.startWaiting) ?? .unknown
             }
             if let value = suffix("stopped.") {
                 return .stopped(StopReason(rawValue: value) ?? .unknown)
@@ -415,6 +590,13 @@ final class AccountTwoRoutesJournal: ObservableObject {
                       let failure = StickerFailure(rawValue: String(parts[3])) else { return .unknown }
                 return .stickerDiagnostic(route: route, format: format, step: step, failure: failure)
             }
+            if let value = suffix("maxSendFailure.") {
+                let parts = value.split(separator: ".", omittingEmptySubsequences: false)
+                guard parts.count == 3, let route = Route(rawValue: String(parts[0])),
+                      let operation = MAXSendOperation(rawValue: String(parts[1])),
+                      let failure = MAXSendFailure(rawValue: String(parts[2])) else { return .unknown }
+                return .maxSendFailure(route: route, operation: operation, failure: failure)
+            }
             if let value = suffix("routeSend.") {
                 let parts = value.split(separator: ".", omittingEmptySubsequences: false)
                 if parts.count == 3,
@@ -424,6 +606,9 @@ final class AccountTwoRoutesJournal: ObservableObject {
                                       result: SendResult(rawValue: String(parts[2])) ?? .failure)
                 }
                 return .unknown
+            }
+            if let value = suffix("tdlibFatal.") {
+                return TDLibFatal.parse(codeValue: value).map(Event.tdlibFatal) ?? .unknown
             }
             switch raw {
             case "appAccountModeStart": return .appAccountModeStart
@@ -621,4 +806,57 @@ final class AccountTwoRoutesJournal: ObservableObject {
             lastEventAt = nil
         }
     }
+
+    // MARK: - Fatal error record (TDLib abort path)
+
+    /// Create the journal directory once, before TDLib can abort. The abort
+    /// handler itself only opens/appends/closes and performs no setup work.
+    nonisolated static func prepareFatalAppend(to fileURL: URL) {
+        let dir = fileURL.deletingLastPathComponent()
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path)
+    }
+
+    /// Append one content-free entry straight to the JSONL file from an
+    /// arbitrary thread inside TDLib's abort path. The in-memory journal (and
+    /// its persistence) is not touched; the next `load()` reads the line back
+    /// as a normal `.tdlibFatal` entry. A dedicated try-lock and a single
+    /// `O_APPEND` write keep this independent of the journal's state, skip on
+    /// contention and never block the abort.
+    nonisolated static func appendFatal(_ diagnostic: TDLibFatalDiagnostic, to fileURL: URL) {
+        let entry = Entry(level: .error, event: .tdlibFatal(TDLibFatal(diagnostic)))
+        guard let data = try? JSONEncoder().encode(entry) else { return }
+        FatalJournalAppend.append(data, to: fileURL.path)
+    }
+}
+
+/// Minimal lock-free-of-journal writer for the fatal path. Its own try-lock is
+/// unrelated to any state another thread may hold, so contention means "skip
+/// this record", never "wait".
+private enum FatalJournalAppend {
+    private static let lock: UnsafeMutablePointer<os_unfair_lock> = {
+        let pointer = UnsafeMutablePointer<os_unfair_lock>.allocate(capacity: 1)
+        pointer.initialize(to: os_unfair_lock())
+        return pointer
+    }()
+
+    static func append(_ data: Data, to path: String) {
+        guard os_unfair_lock_trylock(lock) else { return }
+        defer { os_unfair_lock_unlock(lock) }
+        let descriptor = path.withCString { open($0, O_WRONLY | O_APPEND | O_CREAT, 0o600) }
+        guard descriptor >= 0 else { return }
+        defer { close(descriptor) }
+        var payload = data
+        payload.append(0x0A)
+        payload.withUnsafeBytes { buffer in
+            guard let base = buffer.baseAddress else { return }
+            var offset = 0
+            while offset < buffer.count {
+                let written = write(descriptor, base.advanced(by: offset), buffer.count - offset)
+                guard written > 0 else { return }
+                offset += written
+            }
+        }
+    }
+
 }
