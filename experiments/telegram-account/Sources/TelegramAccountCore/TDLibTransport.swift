@@ -69,6 +69,12 @@ final class DlopenTDLibTransport: TDLibTransport {
             }
         }
 
+        // Фатальные ошибки TDLib (например, отказ записи binlog, после которого
+        // TDLib вызывает abort) фиксируем санитизированно в журнале аккаунта.
+        // Колбэк ставится до создания клиента, один раз на инициализацию
+        // транспорта; текст сообщения наружу не попадает.
+        TDLibFatalErrorReporting.registerOnce(handle: handle)
+
         client = create()
         guard client != nil else {
             dlclose(handle)
